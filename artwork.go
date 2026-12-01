@@ -19,7 +19,6 @@ import (
 	"ytmgo/internal/downloads"
 	"ytmgo/internal/netproxy"
 
-	"github.com/bartventer/httpcache/pkg/urlkey"
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
@@ -65,8 +64,9 @@ type artEntry struct {
 	retryAt               time.Time
 	freshUntil            time.Time
 	local                 bool // bitmap came from the selected download, independent of HTTP freshness
+	stale                 bool // temporary display while retrying a failed HTTP revalidation
 	prefetchUncacheable   bool // only try again when requested for display
-	prefetchDeferredBytes int  // rendition charge from a prefetch blocked by return previews
+	prefetchDeferredBytes int  // rendition charge from a prefetch blocked by cache capacity
 }
 
 type artworkPool struct {
@@ -119,6 +119,7 @@ type artworkCache struct {
 	browsePreviews        artworkPool
 	frame                 uint64
 	lastPlayerCover       artRequest // source last shown, never pins pixels outside the LRU
+	playerPaints          map[*ui.Bitmap]int
 	clock                 uint64
 	queue                 []artDemand
 	running               map[*artEntry]*artworkLoad
@@ -272,6 +273,14 @@ func artworkURL(u *url.URL) bool {
 }
 
 func (f *artworkFrame) get(raw string, requestedEdge int, priority artworkPriority) ui.ImageSource {
+	return f.getCover(raw, requestedEdge, priority, false)
+}
+
+func (f *artworkFrame) getPlayerBar(raw string, requestedEdge int) ui.ImageSource {
+	return f.getCover(raw, requestedEdge, artPlayer, true)
+}
+
+func (f *artworkFrame) getCover(raw string, requestedEdge int, priority artworkPriority, playerBar bool) ui.ImageSource {
 	c := f.cache
 	if c.ctx.Err() != nil {
 		return nil
@@ -289,10 +298,11 @@ func (f *artworkFrame) get(raw string, requestedEdge int, priority artworkPriori
 	}
 	f.markSeen(key, priority)
 	entry := c.entry(key)
-	if priority == artPrefetch && entry != nil && entry.prefetchUncacheable {
+	if priority == artPrefetch && entry != nil && (entry.prefetchUncacheable || entry.stale) {
 		return nil
 	}
-	c.expirePixels(key, entry)
+	now := time.Now()
+	c.expirePixels(key, entry, now)
 	if entry != nil {
 		c.clock++
 		entry.used = c.clock
@@ -308,7 +318,7 @@ func (f *artworkFrame) get(raw string, requestedEdge int, priority artworkPriori
 		return entry.bitmap
 	}
 
-	failed := entry != nil && time.Now().Before(entry.retryAt)
+	failed := entry != nil && now.Before(entry.retryAt)
 	// A larger cached rendition already meets the target. A smaller
 	// rendition can cover the size change while the target loads.
 	if bitmap, size := f.cachedCover(raw, edge, priority); bitmap != nil {
@@ -323,8 +333,10 @@ func (f *artworkFrame) get(raw string, requestedEdge int, priority artworkPriori
 	if !failed {
 		f.want(key, priority)
 	}
-	if priority.browses() {
+	if priority.browses() || playerBar {
 		if bitmap := f.cachedPreview(raw, key, true); bitmap != nil {
+			// A bar preview leaves the panel's previous formal cover available
+			// while both surfaces wait for the current song's formal rendition.
 			return bitmap
 		}
 	}
@@ -412,7 +424,7 @@ func (f *artworkFrame) cachedCover(raw string, except int, priority artworkPrior
 		}
 		key := f.key(raw, size, priority)
 		e := c.entry(key)
-		c.expirePixels(key, e)
+		c.expirePixels(key, e, now)
 		if e != nil && e.bitmap != nil && e.reusable(now) {
 			f.markSeen(key, priority)
 			c.clock++
@@ -452,18 +464,62 @@ func (p *artworkPool) releasePixels(e *artEntry) {
 	e.pixelBytes = 0
 }
 
+// MyGo keeps the element's Local alive while its exit layer still draws the
+// bitmap. Count surfaces by bitmap, including any previous-song fallback.
+func (c *artworkCache) retainPlayerArtwork(b *ui.Bitmap) func() {
+	c.mu.Lock()
+	if c.playerPaints == nil {
+		c.playerPaints = make(map[*ui.Bitmap]int)
+	}
+	c.playerPaints[b]++
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		freed := c.releasePlayerArtwork(b)
+		c.mu.Unlock()
+		if freed && c.redraw != nil && c.ctx.Err() == nil {
+			c.redraw()
+		}
+	}
+}
+
+// Called on the view thread after the last paint, with mu held.
+func (c *artworkCache) releasePlayerArtwork(b *ui.Bitmap) (freed bool) {
+	if c.playerPaints[b] > 1 {
+		c.playerPaints[b]--
+		return false
+	}
+	delete(c.playerPaints, b)
+	for _, pool := range [...]*artworkPool{&c.small, &c.browse, &c.player} {
+		for key, e := range pool.entries {
+			if e.bitmap == b {
+				if !c.visible[key] {
+					freed = e.pixelBytes > 0
+					pool.releasePixels(e)
+				}
+				return freed
+			}
+		}
+	}
+	// The bitmap may have been evicted or its source replaced during the exit.
+	b.ReleasePixels()
+	return false
+}
+
 func (e *artEntry) reusable(now time.Time) bool {
-	return e.local || e.freshUntil.After(now)
+	return e.local || !e.stale && e.freshUntil.After(now)
 }
 
 // Pixels already on screen belong to that displayed image. On a later use,
 // expired or non-cacheable pixels must go through HTTP validation again.
-func (c *artworkCache) expirePixels(key artRequest, e *artEntry) {
-	if e == nil || e.bitmap == nil || c.visible[key] || e.reusable(time.Now()) {
+// A temporary stale response also expires on screen at its retry deadline.
+func (c *artworkCache) expirePixels(key artRequest, e *artEntry, now time.Time) {
+	if e == nil || e.bitmap == nil || e.reusable(now) || c.visible[key] && (!e.stale || now.Before(e.retryAt)) {
 		return
 	}
 	c.pool(key).bytes -= e.bytes
 	e.bitmap, e.bytes, e.pixelBytes, e.firstPaint, e.tinted = nil, 0, 0, 0, false
+	e.stale = false
 }
 
 func (f *artworkFrame) want(key artRequest, priority artworkPriority) {
@@ -493,13 +549,16 @@ func (f *artworkFrame) submit() bool {
 	c.updateLoads(f.wanted, now)
 	for _, pool := range []*artworkPool{&c.small, &c.browse, &c.player} {
 		for key, e := range pool.entries {
-			if e.bitmap != nil && !e.local && e.freshUntil.IsZero() && !f.seen[key] {
+			seen := f.seen[key]
+			if e.bitmap != nil && !e.local && e.freshUntil.IsZero() && !seen {
 				// Non-reusable image objects live only while displayed.
 				pool.bytes -= e.bytes
 				delete(pool.entries, key)
-			} else if e.pixelBytes > 0 && (!f.seen[key] || (e.firstPaint > 0 && e.firstPaint < c.frame)) {
+			} else if !seen && c.playerPaints[e.bitmap] != 0 {
+				// An exiting player surface can still use these pixels.
+			} else if e.pixelBytes > 0 && (!seen || (e.firstPaint > 0 && e.firstPaint < c.frame)) {
 				pool.releasePixels(e)
-			} else if e.bitmap != nil && (previous[key] || e.peeked) && !f.seen[key] {
+			} else if e.bitmap != nil && (previous[key] || e.peeked) && !seen {
 				// The CPU renderer can have restored pixels while the image was
 				// on screen. Drop that working set when it leaves the viewport.
 				e.bitmap.ReleasePixels()
@@ -519,11 +578,11 @@ func (f *artworkFrame) submit() bool {
 				continue
 			}
 			// Recheck prefetch after pixel release and any completion since get.
-			if e := c.entry(key); e != nil && (e.cancel != nil || e.bitmap != nil || now.Before(e.retryAt) ||
-				(priority == artPrefetch && c.prefetchBlocked(e, covers, now))) {
+			d := artDemand{key, priority}
+			if c.skipArtworkLoad(d, covers, now) {
 				continue
 			}
-			c.queue = append(c.queue, artDemand{key, priority})
+			c.queue = append(c.queue, d)
 		}
 	}
 	c.startQueued()
@@ -570,6 +629,12 @@ func (c *artworkCache) download(ctx context.Context, d artDemand) ([]byte, http.
 		return nil, nil
 	}
 	defer res.Body.Close()
+	if client == c.client {
+		// A direct origin response cannot label itself as a local cache hit.
+		res.Header = res.Header.Clone()
+		res.Header.Del("X-From-Cache")
+		res.Header.Del("X-Httpcache-Status")
+	}
 	// V0.14 returns the stored body and the merged headers after a 304.
 	// Ordinary cache hits and stale-if-error responses carry no new authority.
 	if client == c.client || res.Header.Get("X-Httpcache-Status") == "REVALIDATED" {
@@ -596,6 +661,7 @@ type decoded struct {
 	bodyID       uint64
 	local        bool
 	invalid      bool
+	stale        bool // Temporary display after a failed HTTP revalidation.
 }
 
 func (c *artworkCache) load(ctx context.Context, d artDemand, e *artEntry) decoded {
@@ -623,15 +689,20 @@ func (c *artworkCache) load(ctx context.Context, d artDemand, e *artEntry) decod
 		}
 		ctx = context.WithValue(ctx, artworkPreviewHTTPKey{}, e)
 	}
+	var record artworkRecordVersion
+	if !d.avatar && c.disk != nil {
+		ctx = context.WithValue(ctx, artworkRecordKey{}, &record)
+	}
 	data, headers := c.download(ctx, d)
 	art := c.decodeResponse(ctx, e, data, headers, d)
-	if art.invalid && ctx.Err() == nil && !d.avatar && c.disk != nil &&
-		artworkDiskKey(d.url) != "" && d.matches(c.currentCovers()) {
-		u, _ := url.Parse(d.url)
-		_ = c.disk.Delete(urlkey.Normalize(u))
-		if headers.Get("X-From-Cache") == "1" && ctx.Err() == nil {
+	if art.invalid && record.id != "" {
+		c.discardInvalidArtwork(ctx, d, record)
+		if headers.Get("X-From-Cache") == "1" && ctx.Err() == nil && d.matches(c.currentCovers()) {
 			data, headers = c.download(ctx, d)
 			art = c.decodeResponse(ctx, e, data, headers, d)
+			if art.invalid && record.id != "" {
+				c.discardInvalidArtwork(ctx, d, record)
+			}
 		}
 	}
 	return art
@@ -643,8 +714,13 @@ func (c *artworkCache) decode(ctx context.Context, data []byte, edge int) decode
 
 func (c *artworkCache) decodeResponse(ctx context.Context, e *artEntry, data []byte, headers http.Header, d artDemand) decoded {
 	freshUntil := artworkFreshUntil(headers, time.Now())
+	stale := headers.Get("X-Httpcache-Status") == "STALE"
+	if stale {
+		freshUntil = time.Time{}
+	}
 	art := c.decodePixels(ctx, e, data, d.edge, freshUntil, !d.avatar && !freshUntil.IsZero())
 	art.freshUntil = freshUntil
+	art.stale = stale
 	if art.bitmap != nil && !d.avatar {
 		art.bodyID = artworkBodyID(data)
 	}
@@ -672,12 +748,16 @@ func (c *artworkCache) decodePixels(ctx context.Context, e *artEntry, data []byt
 	}
 	tint, tinted := artworkTint(im)
 	w, h := im.Bounds().Dx(), im.Bounds().Dy()
+	previewEXIF := data
 	if w > edge || h > edge {
 		scale := float64(edge) / float64(max(w, h))
 		w = max(1, int(float64(w)*scale))
 		h = max(1, int(float64(h)*scale))
 		dst := image.NewRGBA(image.Rect(0, 0, w, h))
 		draw.CatmullRom.Scale(dst, dst.Bounds(), im, im.Bounds(), draw.Src, nil)
+		if orientation := artworkJPEGOrientation(data); orientation > 1 {
+			dst = orientArtwork(dst, orientation)
+		}
 		// MyGo restores from these exact bytes if its GPU texture is lost.
 		// Keep oversized non-resizable CDN originals out of the restore path.
 		var encoded bytes.Buffer
@@ -691,6 +771,7 @@ func (c *artworkCache) decodePixels(ctx context.Context, e *artEntry, data []byt
 		}
 		data = encoded.Bytes()
 		im = dst
+		previewEXIF = nil // The resized pixels already have the correct orientation.
 	}
 	if ctx.Err() != nil {
 		return decoded{}
@@ -701,7 +782,7 @@ func (c *artworkCache) decodePixels(ctx context.Context, e *artEntry, data []byt
 	}
 	art := decoded{bitmap: bitmap, encodedBytes: cap(data), tint: tint, tinted: tinted}
 	if preview {
-		art.preview = newArtworkPreview(im, data)
+		art.preview = newArtworkPreview(im, previewEXIF)
 	}
 	return art
 }
@@ -725,7 +806,7 @@ func (f *artworkFrame) tint(raw string) (ui.Color, bool) {
 		key := f.key(raw, size, artPrimary)
 		e := c.entry(key)
 		// A non-cacheable response may colour the cover while it is displayed.
-		if e != nil && e.tinted && (e.reusable(now) || c.visible[key] || f.seen[key]) {
+		if e != nil && e.tinted && (!e.stale || now.Before(e.retryAt)) && (e.reusable(now) || c.visible[key] || f.seen[key]) {
 			return e.tint, true
 		}
 	}
@@ -758,8 +839,9 @@ func (c *artworkCache) finish(d artDemand, e *artEntry, art decoded) {
 		current = false
 	}
 	uncacheable := bitmap != nil && !art.local && !art.freshUntil.After(now)
-	if current && bitmap != nil && !uncacheable && d.asset == nil && !d.avatar && job.newer.request == 0 {
-		c.acceptArtworkBody(d.artRequest, version, art.freshUntil)
+	invalidated := false
+	if current && bitmap != nil && !art.stale && d.asset == nil && !d.avatar && job.newer.request == 0 {
+		invalidated = c.acceptArtworkBody(d.artRequest, version, art.freshUntil)
 	}
 	if current && wanted && job.priority == artPrefetch && uncacheable {
 		// Remember this outcome in the LRU so prefetch stays idle. A visible
@@ -769,36 +851,33 @@ func (c *artworkCache) finish(d artDemand, e *artEntry, art decoded) {
 	}
 	if current {
 		pixels, charge := 0, 0
-		deferred := false
+		blocked := false
 		if bitmap != nil {
 			// submit releases pixels on the view thread. Until then a background
 			// completion must pay their full cost without displacing useful covers.
 			pixels = artworkPixelCost(bitmap.Size())
 			charge = art.encodedBytes + pixels
-			for pool.bytes+charge > pool.budget {
-				if !wanted || !pool.evictOldest(c.visible) {
-					bitmap = nil
-					break
+			victims, freed, fits := pool.renditionSpace(charge, c.visible, e)
+			if fits && (wanted || len(victims) == 0) &&
+				c.canMakeArtworkRoom(charge, freed, wanted && job.priority < artPrefetch, covers, now) {
+				for _, key := range victims {
+					pool.bytes -= pool.entries[key].bytes
+					delete(pool.entries, key)
 				}
-			}
-			if bitmap != nil {
-				var room bool
-				room, deferred = c.makeArtworkRoom(charge, wanted && job.priority < artPrefetch, covers, now)
-				if !room {
-					bitmap = nil
-				}
+				c.makeArtworkRoom(charge, covers, now)
+			} else {
+				bitmap = nil
+				blocked = true
 			}
 		}
-		if deferred && wanted {
-			// Space reserved for a return preview is a scheduling decision.
+		if blocked && wanted && job.priority == artPrefetch {
+			// Retry when available capacity or the demand's priority changes.
 			e.prefetchDeferredBytes = charge
 			e.retryAt = time.Time{}
 			current = false
 		} else if bitmap == nil {
 			if wanted {
-				delay := min(artworkRetryBase<<e.failures, artworkRetryMax)
-				e.failures = min(e.failures+1, 6)
-				e.retryAt = now.Add(delay)
+				e.deferRetry(now)
 			} else {
 				pool.bytes -= e.bytes
 				delete(pool.entries, d.artRequest)
@@ -809,9 +888,14 @@ func (c *artworkCache) finish(d artDemand, e *artEntry, art decoded) {
 			e.tint, e.tinted = art.tint, art.tinted
 			e.freshUntil = art.freshUntil
 			e.local = art.local
+			e.stale = art.stale
 			e.prefetchUncacheable = false
-			e.failures = 0
-			e.retryAt = time.Time{}
+			if e.stale {
+				e.deferRetry(now)
+			} else {
+				e.failures = 0
+				e.retryAt = time.Time{}
+			}
 			e.pixelBytes = pixels
 			e.bytes = charge
 			pool.bytes += e.bytes
@@ -826,13 +910,19 @@ func (c *artworkCache) finish(d artDemand, e *artEntry, art decoded) {
 	unlockCovers()
 	c.startQueued()
 	c.mu.Unlock()
-	if current && wanted && c.redraw != nil && c.ctx.Err() == nil {
+	if (current && wanted || invalidated) && c.redraw != nil && c.ctx.Err() == nil {
 		c.redraw()
 	}
 }
 
+func (e *artEntry) deferRetry(now time.Time) {
+	delay := min(artworkRetryBase<<e.failures, artworkRetryMax)
+	e.failures = min(e.failures+1, 6)
+	e.retryAt = now.Add(delay)
+}
+
 // One timer wakes the view when failed entries become retryable, even while
-// playback is idle. Only visible views request work, so offscreen images are not retried.
+// playback is idle. Capacity deferrals wait for a change in demand or room.
 // Caller holds mu; expired entries need no further wakeup until requested again.
 func (c *artworkCache) scheduleRetry(now time.Time) {
 	if c.redraw == nil || c.ctx.Err() != nil {
@@ -841,7 +931,7 @@ func (c *artworkCache) scheduleRetry(now time.Time) {
 	next := time.Time{}
 	for _, pool := range []*artworkPool{&c.small, &c.browse, &c.player} {
 		for _, e := range pool.entries {
-			if e.cancel == nil && e.bitmap == nil && e.retryAt.After(now) && (next.IsZero() || e.retryAt.Before(next)) {
+			if e.cancel == nil && (e.bitmap == nil || e.stale) && e.retryAt.After(now) && (next.IsZero() || e.retryAt.Before(next)) {
 				next = e.retryAt
 			}
 		}

@@ -1,13 +1,55 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"net/http"
 	"testing"
 
 	"ytmgo/internal/audioquality"
+	"ytmgo/internal/catalog"
 	"ytmgo/internal/downloads"
 )
+
+func TestDownloadExtrasOnlySavesFreshPublicCover(t *testing.T) {
+	const raw = "https://i.ytimg.com/download-cover"
+	body := artworkTestPNG(t, 64, 48)
+	for _, tc := range []struct {
+		name, control, age string
+		wantCover          bool
+	}{
+		{"fresh", "public, max-age=3600", "0", true},
+		{"stale-if-error", "public, max-age=10, stale-if-error=120", "20", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			loadHTTPArtwork(t, dir, raw, func(*http.Request) (*http.Response, error) {
+				return artworkHTTPResponse(body, http.Header{"Cache-Control": {tc.control}, "Age": {tc.age}, "Etag": {`"v1"`}}), nil
+			})
+			c := artworkRegressionCache(t, dir, artworkTransport(func(req *http.Request) (*http.Response, error) {
+				if got := req.Header.Get("If-None-Match"); tc.wantCover || got != `"v1"` {
+					t.Errorf("unexpected cover revalidation with validator %q", got)
+				}
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+			}))
+			if !tc.wantCover {
+				sourceArtworkFrame(c, raw, 384, artPrimary)
+				c.workers.Wait()
+				if shown := sourceArtworkFrame(c, raw, 384, artPrimary); shown == nil {
+					t.Error("stale-if-error fixture did not display the cached cover")
+				}
+			}
+			app := &desktop{art: c, catalog: catalog.NewWithOptions(catalog.Options{
+				HTTPClient: &http.Client{Transport: artworkTransport(artworkRegressionOffline)},
+			})}
+			_, cover := app.downloadExtras(t.Context(), catalog.Item{ID: "AAAAAAAAAAA", Artwork: raw})
+			if tc.wantCover && !bytes.Equal(cover, body) || !tc.wantCover && len(cover) != 0 {
+				t.Errorf("%s response produced %d offline cover bytes", tc.name, len(cover))
+			}
+		})
+	}
+}
 
 // Downloading keeps the listener where they asked, and asking again for a
 // paused or failed song restarts it.

@@ -657,27 +657,77 @@ func TestArtworkPreviewCanceledWithdrawalKeepsLastDisplay(t *testing.T) {
 }
 
 func TestArtworkPreviewMatchesJPEGOrientation(t *testing.T) {
-	var data bytes.Buffer
-	im := tintFill(96, 64, func(x, y int) color.RGBA {
-		return color.RGBA{uint8(x * 2), uint8(y * 3), 20, 255}
-	})
-	if err := jpeg.Encode(&data, im, nil); err != nil {
-		t.Fatal(err)
+	colors := [4]color.RGBA{{240, 20, 20, 255}, {20, 220, 20, 255}, {20, 20, 240, 255}, {220, 220, 20, 255}}
+	for _, tc := range []struct {
+		name        string
+		orientation byte
+		corners     [4]int
+		portrait    bool
+	}{
+		{"clockwise", 6, [4]int{2, 0, 3, 1}, true},
+		{"mirror", 2, [4]int{1, 0, 3, 2}, false},
+	} {
+		for _, size := range []struct{ width, edge int }{{96, 128}, {256, 128}, {256, 384}, {512, 384}} {
+			t.Run(fmt.Sprintf("%s/%d-at-%d", tc.name, size.width, size.edge), func(t *testing.T) {
+				w, h := size.width, size.width/2
+				im := tintFill(w, h, func(x, y int) color.RGBA {
+					return colors[2*(2*y/h)+2*x/w]
+				})
+				var data bytes.Buffer
+				if err := jpeg.Encode(&data, im, &jpeg.Options{Quality: 92}); err != nil {
+					t.Fatal(err)
+				}
+				// APP1 EXIF, little endian, with one short Orientation field.
+				exif := []byte{0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0,
+					'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, tc.orientation, 0, 0, 0, 0, 0, 0, 0}
+				jpg := data.Bytes()
+				body := append(append(append([]byte{}, jpg[:2]...), exif...), jpg[2:]...)
+				c := artworkTestCache(t, body)
+				const raw = "https://i.ytimg.com/preview-jpeg"
+				check := func(label string, source ui.ImageSource, edge int) {
+					t.Helper()
+					bitmap, ok := source.(*ui.Bitmap)
+					if !ok {
+						t.Errorf("%s bitmap missing", label)
+						return
+					}
+					wantW, wantH := edge, edge/2
+					if tc.portrait {
+						wantW, wantH = wantH, wantW
+					}
+					w, h := bitmap.Size()
+					if w != wantW || h != wantH {
+						t.Errorf("%s shape = %dx%d, want %dx%d", label, w, h, wantW, wantH)
+					}
+					raster := artworkTestRaster(bitmap, w, h)
+					points := [4]image.Point{{w / 4, h / 4}, {w * 3 / 4, h / 4}, {w / 4, h * 3 / 4}, {w * 3 / 4, h * 3 / 4}}
+					for i, p := range points {
+						got, want := raster.RGBAAt(p.X, p.Y), colors[tc.corners[i]]
+						if !artworkTestColorNear(got, want) {
+							t.Errorf("%s corner %d = %v, want %v", label, i, got, want)
+						}
+					}
+				}
+				sourceArtworkFrame(c, raw, size.edge, artPrimary)
+				c.workers.Wait()
+				check("formal", sourceArtworkFrame(c, raw, size.edge, artPrimary), min(w, size.edge))
+				artworkPreviewEvict(t, c, artRequest{url: raw, edge: size.edge})
+				check("preview", c.peek(raw, size.edge), 48)
+			})
+		}
 	}
-	// APP1 EXIF, little endian, with one short Orientation field (6).
-	exif := []byte{0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0,
-		'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0}
-	body := append(append(append([]byte{}, data.Bytes()[:2]...), exif...), data.Bytes()[2:]...)
-	c := artworkTestCache(t, body)
-	const raw = "https://i.ytimg.com/preview-jpeg"
-	sourceArtworkFrame(c, raw, 128, artPrimary)
-	c.workers.Wait()
-	requireArtworkSourceWidth(t, sourceArtworkFrame(c, raw, 128, artPrimary), 64)
-	artworkPreviewEvict(t, c, artRequest{url: raw, edge: 128})
-	b := c.peek(raw, 128).(*ui.Bitmap)
-	if w, h := b.Size(); w != 32 || h != 48 {
-		t.Fatalf("EXIF preview size = %dx%d", w, h)
-	}
+}
+
+func artworkTestRaster(b ui.ImageSource, w, h int) *image.RGBA {
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Box(c).Fill().Draw(func(p *ui.Painter, r ui.Rect) { p.Image(b, r, ui.Cover) })
+	}, w, h)
+	return tt.Image()
+}
+
+func artworkTestColorNear(got, want color.RGBA) bool {
+	near := func(a, b uint8) bool { return max(a, b)-min(a, b) <= 6 }
+	return got.A == want.A && near(got.R, want.R) && near(got.G, want.G) && near(got.B, want.B)
 }
 
 func BenchmarkArtworkPreviewCreate(b *testing.B) {

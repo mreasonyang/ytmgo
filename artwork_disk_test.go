@@ -136,6 +136,8 @@ func TestArtworkDiskSkipsTransientAndUncacheableResponses(t *testing.T) {
 		{"query", "https://i.ytimg.com/image?token=synthetic", "public, max-age=86400", false, false, false},
 		{"no-store", "https://i.ytimg.com/image", "public, no-store", false, false, false},
 		{"private", "https://i.ytimg.com/image", "private, max-age=3600", false, false, false},
+		{"invalid-escape", "https://i.ytimg.com/image", `public, option=x\, private, max-age=3600`, false, false, false},
+		{"unclosed-quote", "https://i.ytimg.com/image", `public, option="x, no-store, stale-while-revalidate=60`, false, false, false},
 		{"cookie", "https://i.ytimg.com/image", "public, max-age=3600", false, true, false},
 		{"invalid", "https://i.ytimg.com/image", "public, max-age=3600", false, false, true},
 	} {
@@ -844,6 +846,56 @@ func TestArtworkHTTPStorageFailureStillDisplaysImage(t *testing.T) {
 	}
 	if requests != 2 {
 		t.Fatal("failed storage did not degrade to ordinary download")
+	}
+}
+
+func TestArtworkHTTPReplacementAtDiskLimitWithdrawsOldResponse(t *testing.T) {
+	const raw = "https://i.ytimg.com/replacement-at-disk-limit"
+	dir := t.TempDir()
+	loadHTTPArtwork(t, dir, raw, func(*http.Request) (*http.Response, error) {
+		h := http.Header{"Cache-Control": {"public, max-age=0, stale-if-error=3600"}, "Etag": {`"old"`}}
+		return artworkHTTPResponse(artworkTestPNG(t, 24, 24), h), nil
+	})
+
+	c := artworkTestCache(t, nil)
+	c.disk = &artworkDisk{dir: dir, freeSpace: func(string) (uint64, error) { return 0, nil }}
+	c.client.Transport = artworkTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("If-None-Match") != `"old"` {
+			t.Error("replacement request lost its validator")
+		}
+		h := http.Header{"Cache-Control": {"public, max-age=3600"}, "Etag": {`"new"`}}
+		return artworkHTTPResponse(artworkTestPNG(t, 48, 48), h), nil
+	})
+	sourceArtworkFrame(c, raw, 128, artPrimary)
+	c.workers.Wait()
+	requireArtworkSourceWidth(t, sourceArtworkFrame(c, raw, 128, artPrimary), 48)
+	if _, err := c.disk.Get(raw); err == nil {
+		t.Fatal("out-of-space replacement left the old stale-if-error grant on disk")
+	}
+}
+
+func BenchmarkArtworkDiskIndexNoVary(b *testing.B) {
+	const raw = "https://i.ytimg.com/bench-index"
+	for _, others := range []int{0, 5000} {
+		b.Run(fmt.Sprintf("%d-other-files", others), func(b *testing.B) {
+			d := &artworkDisk{dir: b.TempDir()}
+			if err := setArtworkRecord(d, raw, "0", []byte("cover")); err != nil {
+				b.Fatal(err)
+			}
+			body := make([]byte, 1024)
+			for i := range others {
+				path := filepath.Join(d.dir, fmt.Sprintf("%064x.0", i))
+				if err := os.WriteFile(path, body, 0600); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := d.Get(raw); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

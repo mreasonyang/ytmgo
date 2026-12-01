@@ -29,6 +29,9 @@ type artworkAuthority struct {
 // An older request can supply pixels for the accepted body, but only while
 // the newer response authorizes reuse. Caller holds the cache lock.
 func (job *artworkLoad) responseVersion(art *decoded, now time.Time) (artworkVersion, bool) {
+	if art.stale {
+		return artworkVersion{body: art.bodyID}, job.newer.request == 0
+	}
 	if job.newer.request == 0 {
 		return artworkVersion{request: job.started, body: art.bodyID}, true
 	}
@@ -109,31 +112,20 @@ func (c *artworkCache) artworkRoom() int {
 		c.smallPreviews.bytes - c.browsePreviews.bytes
 }
 
-func (c *artworkCache) previewEvictionRoom(covers *downloads.CoverIndex, now time.Time) (available, protected int) {
-	available = c.artworkRoom() + c.smallPreviews.bytes + c.browsePreviews.bytes
-	protected = c.smallPreviews.protectedPreviewBytes(covers, now) + c.browsePreviews.protectedPreviewBytes(covers, now)
-	return
-}
-
-func (c *artworkCache) prefetchBlocked(e *artEntry, covers *downloads.CoverIndex, now time.Time) bool {
-	if e.prefetchUncacheable {
+func (c *artworkCache) canMakeArtworkRoom(charge, freed int, reclaimProtected bool, covers *downloads.CoverIndex, now time.Time) bool {
+	available := c.artworkRoom() + freed
+	if charge <= available {
 		return true
 	}
-	if e.prefetchDeferredBytes == 0 || e.prefetchDeferredBytes <= c.artworkRoom() {
-		return false
+	available += c.smallPreviews.bytes + c.browsePreviews.bytes
+	if !reclaimProtected {
+		available -= c.smallPreviews.protectedPreviewBytes(covers, now) + c.browsePreviews.protectedPreviewBytes(covers, now)
 	}
-	available, protected := c.previewEvictionRoom(covers, now)
-	return protected > 0 && e.prefetchDeferredBytes > available-protected
+	return charge <= available
 }
 
-func (c *artworkCache) makeArtworkRoom(charge int, reclaimProtected bool, covers *downloads.CoverIndex, now time.Time) (room, deferred bool) {
-	if !reclaimProtected && charge > c.artworkRoom() {
-		// Check before evicting previews so a deferred load leaves them intact.
-		available, protected := c.previewEvictionRoom(covers, now)
-		if charge > available-protected {
-			return false, charge <= available
-		}
-	}
+// Caller checked canMakeArtworkRoom before evicting any entries.
+func (c *artworkCache) makeArtworkRoom(charge int, covers *downloads.CoverIndex, now time.Time) {
 	for charge > c.artworkRoom() {
 		pool := &c.smallPreviews
 		key, victim, protected := pool.oldestPreview(covers, now)
@@ -141,12 +133,8 @@ func (c *artworkCache) makeArtworkRoom(charge int, reclaimProtected bool, covers
 		if other != nil && evictPreviewFirst(other, otherProtected, victim, protected) {
 			pool, key, victim = &c.browsePreviews, otherKey, other
 		}
-		if victim == nil {
-			return false, false
-		}
 		pool.removePreview(key, victim)
 	}
-	return true, false
 }
 
 func (e *artEntry) protectedPreview(key artRequest, covers *downloads.CoverIndex, now time.Time) bool {
@@ -281,7 +269,7 @@ func newArtworkPreview(im image.Image, encoded []byte) *ui.Bitmap {
 	pixels := image.NewRGBA(image.Rect(0, 0, w, h))
 	draw.ApproxBiLinear.Scale(pixels, pixels.Bounds(), im, bounds, draw.Src, nil)
 	if orientation := artworkJPEGOrientation(encoded); orientation > 1 {
-		pixels = orientArtworkPreview(pixels, orientation)
+		pixels = orientArtwork(pixels, orientation)
 	}
 	return ui.NewBitmap(pixels)
 }
@@ -334,7 +322,7 @@ func artworkTIFFOrientation(tiff []byte) uint16 {
 	return 0
 }
 
-func orientArtworkPreview(src *image.RGBA, orientation uint16) *image.RGBA {
+func orientArtwork(src *image.RGBA, orientation uint16) *image.RGBA {
 	w, h := src.Bounds().Dx(), src.Bounds().Dy()
 	size := image.Pt(w, h)
 	if orientation >= 5 {
@@ -409,22 +397,29 @@ func artworkPreviewWithdrawn(res *http.Response) bool {
 // A newly accepted response supplies the deadline for every rendition of its
 // body at this URL. A changed body invalidates older renditions, even without
 // enough room to stage a new preview. Distinct sized CDN URLs stay separate.
-func (c *artworkCache) acceptArtworkBody(key artRequest, version artworkVersion, freshUntil time.Time) {
+func (c *artworkCache) acceptArtworkBody(key artRequest, version artworkVersion, freshUntil time.Time) (invalidated bool) {
 	for _, edge := range artworkBuckets {
 		key.edge = edge
 		p := c.previewPool(key)
 		if old := p.entries[key]; old != nil && old.version.request <= version.request {
 			if old.version.body != version.body {
+				invalidated = invalidated || !old.staged
 				p.removePreview(key, old)
 			} else {
 				old.version, old.freshUntil = version, freshUntil
 			}
 		}
-		if old := c.entry(key); old != nil && old.bitmap != nil && old.version.request < version.request {
+		formal := c.pool(key)
+		if old := formal.entries[key]; old != nil && old.bitmap != nil && old.version.request < version.request {
 			if old.version.body == version.body {
 				old.version, old.freshUntil = version, freshUntil
+				if old.stale {
+					old.stale, old.failures, old.retryAt = false, 0, time.Time{}
+				}
 			} else {
-				old.freshUntil = time.Time{}
+				formal.bytes -= old.bytes
+				delete(formal.entries, key)
+				invalidated = true
 			}
 		}
 	}
@@ -434,6 +429,7 @@ func (c *artworkCache) acceptArtworkBody(key artRequest, version artworkVersion,
 			older.newer = artworkAuthority{version, freshUntil}
 		}
 	}
+	return invalidated
 }
 
 // Caller holds mu and the source index lock. Only the same effective HTTP

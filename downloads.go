@@ -263,7 +263,7 @@ func (a *desktop) downloadExtras(ctx context.Context, it catalog.Item) (catalog.
 	var cover []byte
 	if it.Artwork != "" && artworkDiskKey(it.Artwork) != "" {
 		data, h := a.art.download(ctx, artDemand{artRequest: artRequest{url: it.Artwork, edge: artworkEdge}, priority: artSecondary})
-		if artworkPublicResponse(h) {
+		if h.Get("X-Httpcache-Status") != "STALE" && artworkPublicResponse(h) {
 			cover = data
 		}
 	}

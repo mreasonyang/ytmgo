@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -272,6 +273,62 @@ func TestArtworkSourceCorruptWinnerFallsBackToAnotherDownload(t *testing.T) {
 	sourceArtworkFrame(c, artworkSourceURL, 128, artPrimary)
 	c.workers.Wait()
 	requireArtworkSourceWidth(t, c.peek(artworkSourceURL, 128), 29)
+}
+
+func TestArtworkOfflineAlbumCoverCopiesRemainIndependentAcrossURLs(t *testing.T) {
+	const tracks = 12
+	const otherURL = "https://i.ytimg.com/another-album"
+	cover := artworkDesktopPNG(768)
+	covers := make(map[string][]byte, tracks)
+	var ids [tracks]string
+	for i := range ids {
+		ids[i] = fmt.Sprintf("albumCut%03d", i)
+		covers[ids[i]] = cover
+	}
+	m, root := artworkSourceLibrary(t, covers)
+	for i, id := range ids {
+		raw := artworkSourceURL
+		if i == len(ids)-1 {
+			raw = otherURL
+		}
+		completeArtworkSource(t, m, id, raw)
+	}
+	paths, err := filepath.Glob(filepath.Join(root, downloads.Guest, "*", "cover"))
+	if err != nil || len(paths) != tracks {
+		t.Fatalf("expected %d saved covers, found %d: %v", tracks, len(paths), err)
+	}
+	var total int
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(data, cover) {
+			t.Fatalf("saved cover differs from the album fixture: %v", err)
+		}
+		total += len(data)
+	}
+	t.Logf("%d per-track cover paths, %d logical bytes, %d identical bytes beyond the first copy", tracks, total, total-len(cover))
+
+	for _, id := range ids[:len(ids)-1] {
+		if err := m.Remove(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := artworkTestCache(t, nil)
+	c.downloadCovers = m
+	remote := artworkTestPNG(t, 31, 24)
+	var requests atomic.Int32
+	c.client.Transport = artworkTransport(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return artworkHTTPResponse(remote, http.Header{"Cache-Control": {"public, max-age=3600"}}), nil
+	})
+	sourceArtworkFrame(c, artworkSourceURL, 128, artPrimary)
+	c.workers.Wait()
+	requireArtworkSourceWidth(t, c.peek(artworkSourceURL, 128), 31)
+	sourceArtworkFrame(c, otherURL, 128, artPrimary)
+	c.workers.Wait()
+	requireArtworkSourceWidth(t, c.peek(otherURL, 128), 128)
+	if calls := requests.Load(); calls != 1 {
+		t.Fatalf("expected only the removed album URL to fetch a cover, got %d origin calls", calls)
+	}
 }
 
 func TestArtworkSourceAvatarDoesNotUseDownloadOrPublicDisk(t *testing.T) {

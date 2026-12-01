@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -364,5 +366,349 @@ func TestNativePlayerArtworkStillCrossfadesWhenTrackChanges(t *testing.T) {
 	tt.Advance(tokenMotionBase)
 	if got := pixel(); got != to {
 		t.Fatalf("finished cover = %v, want %v", got, to)
+	}
+}
+
+func artworkPlayerDesktop(c *artworkCache, item catalog.Item, panel bool) *desktop {
+	m, _ := nativeViewFixture()
+	m.Route, m.Query, m.Page = "search", "fixture", catalog.Page{Title: "Offline"}
+	m.Current, m.Queue, m.LibraryItems, m.Playing = item, nil, nil, false
+	m.Panel, m.PanelTab, m.instantMotion = panel, "lyrics", true
+	return &desktop{ctx: c.ctx, art: c, model: *m, artworkScale: 2, windowVisible: true}
+}
+
+func artworkPlayerPixels(t *testing.T, tt *ui.Tester, app *desktop) (bar, panel color.RGBA) {
+	t.Helper()
+	control := "shellOpenNowPlaying"
+	if app.model.Panel {
+		control = "shellCloseNowPlaying"
+	}
+	r, ok := tt.Find(app.tr(control))
+	if !ok {
+		t.Fatal("playing track button missing")
+	}
+	bar = tt.Image().RGBAAt(int(r.X+32), int(r.Y+r.H/2))
+	if app.model.Panel {
+		r, ok := tt.Find(app.tr("nativeArtwork"))
+		if !ok {
+			t.Fatal("cover/video switch missing")
+		}
+		panel = tt.Image().RGBAAt(int(r.X+r.W/2), int(r.Y)-32)
+	}
+	return
+}
+
+func TestArtworkPausedPrefetchWaitsForPoolCapacity(t *testing.T) {
+	for _, promote := range []bool{false, true} {
+		t.Run(map[bool]string{false: "space-released", true: "becomes-visible"}[promote], func(t *testing.T) {
+			ink := color.RGBA{220, 50, 30, 255}
+			currentBody := artworkPreviewFixture(t, 768, 128<<10, ink)
+			nextBody := artworkPreviewFixture(t, 768, 0, ink)
+			c := artworkTestCache(t, nil)
+			const origin = "https://lh3.googleusercontent.com/"
+			current := catalog.Item{ID: "current", Title: "Current", Artwork: origin + "current=s80"}
+			next := catalog.Item{ID: "next", Title: "Next", Artwork: origin + "next=s80"}
+			spare := catalog.Item{ID: current.ID, Title: current.Title, Artwork: origin + "spare=s80"}
+			key := artRequest{url: artworkRequestAt(next.Artwork, 768), edge: 768}
+			wake := make(chan struct{}, 1)
+			c.redraw = func() {
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+			}
+			var attempts atomic.Int32
+			c.client.Transport = artworkTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() == key.url {
+					attempts.Add(1)
+				}
+				body := nextBody
+				if strings.HasPrefix(req.URL.Path, "/current=") {
+					body = currentBody
+				}
+				return artworkHTTPResponse(body, http.Header{"Cache-Control": {"public, max-age=3600"}}), nil
+			})
+			// The alternate current cover is already in the browse pool.
+			sourceArtworkFrame(c, spare.Artwork, 768, artPrimary)
+			c.workers.Wait()
+			app := artworkPlayerDesktop(c, current, true)
+			app.model.Queue = []catalog.Item{current, next}
+			tt := ui.NewTester(app.view, 1440, 940)
+			for range 3 {
+				c.workers.Wait()
+				tt.Frame()
+			}
+			c.workers.Wait()
+			pinned := artRequest{url: artworkRequestAt(current.Artwork, 768), edge: 768}
+			cost := artworkPixelCost(768, 768)
+			c.player.budget = cost + (32 << 10)
+			entry := c.player.entries[pinned]
+			if entry == nil || entry.bitmap == nil || !c.visible[pinned] ||
+				entry.bytes <= 32<<10 || c.player.bytes >= c.player.budget {
+				t.Fatal("fixture did not pin just enough bytes to block the next 768px cover")
+			}
+			// Supply the prepared audio ID offline. The desktop view selects and
+			// schedules the next cover using its ordinary prepared-track path.
+			app.preparedID = next.ID
+			select {
+			case <-wake:
+			default:
+			}
+			tt.Frame()
+			var wakes int
+			for range 6 {
+				c.workers.Wait()
+				select {
+				case <-wake:
+					wakes++
+					tt.Frame()
+				default:
+				}
+			}
+			c.workers.Wait()
+			if wakes > 1 || attempts.Load() > 1 || !c.retryAt.IsZero() {
+				t.Errorf("paused prefetch kept waking the desktop: %d wakes, %d attempts, retry timer armed: %t", wakes, attempts.Load(), !c.retryAt.IsZero())
+			}
+			if e := c.entry(key); e != nil && e.bitmap != nil {
+				t.Fatal("target was admitted under pressure")
+			}
+			if promote {
+				// Retire the pinned display before promoting the same request.
+				app.model.Current.Artwork = ""
+				tt.Frame()
+				app.queueIndex = 1
+				app.model.Current = next
+			} else {
+				app.model.Current = spare
+			}
+			for range 3 {
+				tt.Frame()
+				c.workers.Wait()
+			}
+			if e := c.entry(key); e == nil || e.bitmap == nil {
+				t.Fatal("the next cover did not recover when it could fit")
+			}
+			assertArtworkAccounting(t, c)
+		})
+	}
+}
+
+func TestArtworkPlayerUpdatesVisibleBucketsOnNewHTTPBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		sameURL   bool
+	}{
+		{"same-url", "https://i.ytimg.com/vi/updated/hqdefault.jpg", true},
+		{"separate-size-urls", "https://lh3.googleusercontent.com/updated=s80", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const small, large = 128, 768
+			red, blue := color.RGBA{222, 30, 20, 255}, color.RGBA{24, 56, 223, 255}
+			oldBody, newBody := artworkPreviewFixture(t, small, 0, red), artworkPreviewFixture(t, large, 0, blue)
+			c := artworkTestCache(t, nil)
+			c.disk = &artworkDisk{dir: t.TempDir()}
+			var gets atomic.Int32
+			c.client.Transport = artworkTransport(func(r *http.Request) (*http.Response, error) {
+				n := gets.Add(1)
+				if n == 1 {
+					control := "public, max-age=3600"
+					if tc.sameURL {
+						control = "public, max-age=1"
+					}
+					return artworkHTTPResponse(oldBody, http.Header{"Cache-Control": {control}, "Etag": {`"red"`}}), nil
+				}
+				if got := r.Header.Get("If-None-Match"); (got == `"red"`) != tc.sameURL {
+					t.Errorf("request %s sent validator %q", r.URL, got)
+				}
+				return artworkHTTPResponse(newBody, http.Header{"Cache-Control": {"public, max-age=3600"}, "Etag": {`"blue"`}}), nil
+			})
+			app := artworkPlayerDesktop(c, catalog.Item{ID: "updated", Title: "Updated", Artwork: tc.raw}, false)
+			tt := ui.NewTester(app.view, 1440, 940)
+			c.workers.Wait()
+			tt.Frame()
+			oldTint, ok := c.tint(tc.raw)
+			if before, _ := artworkPlayerPixels(t, tt, app); before != red || gets.Load() != 1 || !ok {
+				t.Fatalf("continuously displayed cover before revalidation = %v, requests = %d, tint present = %t", before, gets.Load(), ok)
+			}
+			if tc.sameURL {
+				old := c.entry(artRequest{url: tc.raw, edge: small})
+				if old == nil || old.freshUntil.IsZero() {
+					t.Fatal("initial 200 did not set a freshness deadline")
+				}
+				time.Sleep(time.Until(old.freshUntil.Add(10 * time.Millisecond)))
+				tt.Frame()
+				c.workers.Wait()
+				if bar, _ := artworkPlayerPixels(t, tt, app); bar != red || gets.Load() != 1 {
+					t.Fatalf("expiry alone changed the displayed cover: bar %v, requests %d", bar, gets.Load())
+				}
+			}
+
+			app.model.Panel = true
+			for range 3 {
+				tt.Frame()
+				c.workers.Wait()
+			}
+			gotBar, gotPanel := artworkPlayerPixels(t, tt, app)
+			wantBar, wantTint := red, oldTint
+			if tc.sameURL {
+				newest := c.entry(artRequest{url: tc.raw, edge: large})
+				if newest == nil || newest.bitmap == nil || newest.tint == oldTint {
+					t.Fatal("updated 200 did not publish the new formal cover and tint")
+				}
+				wantBar, wantTint = blue, newest.tint
+			}
+			if !artworkTestColorNear(gotBar, wantBar) || !artworkTestColorNear(gotPanel, blue) || gets.Load() != 2 {
+				t.Errorf("display after new 200: bar %v (want %v), panel %v (want %v), requests %d", gotBar, wantBar, gotPanel, blue, gets.Load())
+			}
+			peek := c.peek(tc.raw, small)
+			if peek == nil {
+				t.Error("peek lost the formal cover")
+			} else if got := artworkTestRaster(peek, 16, 16).RGBAAt(8, 8); !artworkTestColorNear(got, wantBar) {
+				t.Errorf("peek selected %v, want %v", got, wantBar)
+			}
+			if tint, ok := c.tint(tc.raw); !ok || tint != wantTint {
+				t.Errorf("tint after new 200 = %v (present %t), want %v", tint, ok, wantTint)
+			}
+		})
+	}
+}
+
+func TestArtworkPlayerUsesPaintedPreviewInSmallBar(t *testing.T) {
+	for _, panel := range []bool{false, true} {
+		t.Run(map[bool]string{false: "bar-only", true: "with-panel"}[panel], func(t *testing.T) {
+			const cdn = "https://lh3.googleusercontent.com/"
+			prior := catalog.Item{ID: "prior", Title: "Prior", Artwork: cdn + "prior=s80"}
+			selected := catalog.Item{ID: "selected", Title: "Selected", Artwork: cdn + "selected=s80"}
+			red, blue := color.RGBA{215, 46, 20, 255}, color.RGBA{30, 61, 219, 255}
+			oldBody, newBody := artworkPreviewFixture(t, 384, 0, red), artworkPreviewFixture(t, 384, 0, blue)
+			c := artworkTestCache(t, nil)
+			started, release := make(chan string, 3), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var blocking atomic.Bool
+			c.client.Transport = artworkTransport(func(r *http.Request) (*http.Response, error) {
+				body := oldBody
+				if strings.HasPrefix(r.URL.Path, "/selected=") {
+					body = newBody
+					if blocking.Load() {
+						started <- r.URL.String()
+						select {
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						case <-release:
+						}
+					}
+				}
+				return artworkHTTPResponse(body, http.Header{"Cache-Control": {"public, max-age=3600"}}), nil
+			})
+			sourceArtworkFrame(c, selected.Artwork, 384, artPrimary)
+			c.workers.Wait()
+			sourceArtworkFrame(c, selected.Artwork, 384, artPrimary)
+			artworkPreviewEvict(t, c, artRequest{url: artworkRequestAt(selected.Artwork, 384), edge: 384})
+			requireArtworkSourceWidth(t, c.peek(selected.Artwork, 128), 48)
+
+			app := artworkPlayerDesktop(c, prior, panel)
+			tt := ui.NewTester(app.view, 1440, 940)
+			c.workers.Wait()
+			tt.Frame()
+			if bar, big := artworkPlayerPixels(t, tt, app); !artworkTestColorNear(bar, red) || panel && !artworkTestColorNear(big, red) {
+				t.Fatalf("prior cover missing: bar %v, panel %v", bar, big)
+			}
+			blocking.Store(true)
+			app.model.Current = selected
+			tt.Frame()
+			select {
+			case got := <-started:
+				if !panel && got != artworkRequestAt(selected.Artwork, 128) {
+					t.Errorf("bar requested %s, want its formal cover", got)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("formal cover was not requested while the preview was available")
+			}
+			if bar, big := artworkPlayerPixels(t, tt, app); !artworkTestColorNear(bar, blue) || panel && !artworkTestColorNear(big, red) {
+				t.Errorf("while formal cover is pending: bar %v (want %v), panel %v (want prior %v when open)", bar, blue, big, red)
+			}
+			unblock()
+			c.workers.Wait()
+			tt.Frame()
+			if bar, big := artworkPlayerPixels(t, tt, app); !artworkTestColorNear(bar, blue) || panel && !artworkTestColorNear(big, blue) {
+				t.Errorf("formal cover did not replace fallback: bar %v, panel %v", bar, big)
+			}
+		})
+	}
+}
+
+func TestArtworkPlayerCrossfadeReleasesOutgoingSoftwarePixels(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		t.Run(map[bool]string{false: "warm-skip", true: "outgoing-bitmap-from-another-url"}[fallback], func(t *testing.T) {
+			const from, to = "https://i.ytimg.com/fade-from", "https://i.ytimg.com/fade-to"
+			red, blue := color.RGBA{215, 33, 60, 255}, color.RGBA{35, 73, 205, 255}
+			first, second := artworkPreviewFixture(t, 384, 0, red), artworkPreviewFixture(t, 384, 0, blue)
+			c := artworkTestCache(t, nil)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			if !fallback {
+				unblock()
+			}
+			c.client.Transport = artworkTransport(func(r *http.Request) (*http.Response, error) {
+				body := first
+				if r.URL.String() == to {
+					select {
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					case <-release:
+					}
+					body = second
+				}
+				return artworkHTTPResponse(body, http.Header{"Cache-Control": {"public, max-age=3600"}}), nil
+			})
+			if !fallback {
+				sourceArtworkFrame(c, to, 384, artPlayer)
+				c.workers.Wait()
+			}
+			src := from
+			app := &desktop{art: c}
+			tt := ui.NewTester(func(ctx *ui.Context) {
+				f := c.beginFrame()
+				nativePlayerArtwork(ctx, src, 300, 0, app.actions(&f), palette(true))
+				if f.submit() {
+					ctx.Invalidate()
+				}
+			}, 300, 300)
+			c.workers.Wait()
+			tt.Frame()
+			tt.Advance(time.Second)
+			pixel := func() color.RGBA { return tt.Image().RGBAAt(150, 150) }
+			key := artRequest{url: from, edge: 384}
+			old := c.entry(key)
+			if old == nil || old.bitmap == nil || pixel() != red {
+				t.Fatal("outgoing software cover was not shown")
+			}
+
+			src = to
+			tt.Frame()
+			if fallback {
+				if pixel() != red {
+					t.Fatal("cold skip did not initially show the prior bitmap under the new URL")
+				}
+				unblock()
+				c.workers.Wait()
+				tt.Frame()
+			}
+			tt.Advance(tokenMotionBase / 2)
+			if mid := pixel(); mid.R <= blue.R || mid.R >= red.R {
+				t.Errorf("software crossfade midpoint = %v", mid)
+			}
+			tt.Advance(time.Second)
+			tt.Frame()
+			if got := pixel(); got != blue {
+				t.Errorf("settled cover = %v, want %v", got, blue)
+			}
+			if got := artworkTestPixelBytes(old.bitmap); got != 0 || old.pixelBytes != 0 {
+				t.Errorf("settled fade retained old CPU pixels: resident %d, charged %d", got, old.pixelBytes)
+			}
+			assertArtworkAccounting(t, c)
+		})
 	}
 }

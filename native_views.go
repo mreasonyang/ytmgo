@@ -154,6 +154,8 @@ type ViewActions struct {
 	LyricsClock                                         func() (seconds float64, playing bool)
 	Appearance, Language                                func(string)
 	Artwork                                             func(string, int, artworkPriority) ui.ImageSource
+	artworkPlayerBar                                    func(string, int) ui.ImageSource
+	artworkPlayerPainted                                func(*ui.Bitmap) func()
 	artworkPeek                                         func(string, int) ui.ImageSource
 	artworkReplayed                                     func(string, ui.ImageSource)
 	artworkRevision                                     uint64
@@ -2070,6 +2072,13 @@ func nativePlayerArtwork(c *ui.Context, src string, size, radius float32, a View
 	return nativeCover(c, src, size, radius, a, p, artPlayer)
 }
 
+func nativePlayerBarArtwork(c *ui.Context, src string, size, radius float32, a ViewActions, p nativePalette) ui.Element {
+	if get := a.artworkPlayerBar; get != nil {
+		a.Artwork = func(raw string, edge int, _ artworkPriority) ui.ImageSource { return get(raw, edge) }
+	}
+	return nativePlayerArtwork(c, src, size, radius, a, p)
+}
+
 func nativeArtwork(c *ui.Context, src string, size, radius float32, a ViewActions, p nativePalette) ui.Element {
 	priority := artPrimary
 	if a.secondaryArtwork {
@@ -2091,7 +2100,7 @@ func nativeCover(c *ui.Context, src string, size, radius float32, a ViewActions,
 			ui.Box(c.Key(a.artworkRevision)).Fill().Center().Clip().Children(func() {
 				if artwork != nil {
 					image := ui.Box(c.Key(artwork)).Fill().PassThrough().Transition(nativeCrossfade)
-					a.drawArtwork(c, image, func(paint *ui.Painter, r ui.Rect) { paint.Image(artwork, r, ui.Cover) })
+					a.drawPlayerArtwork(c, image, artwork)
 				} else {
 					ui.Icon(c, nativeIcons["note"]).Size(side, side).TextColor(p.muted)
 				}
@@ -2194,6 +2203,32 @@ func (a ViewActions) drawArtwork(c *ui.Context, e ui.Element, draw func(*ui.Pain
 		if state.revision == revision {
 			draw(p, r)
 		}
+	})
+}
+
+type nativePlayerArtworkPaint struct {
+	release func()
+}
+
+func (p *nativePlayerArtworkPaint) Close() error {
+	if p.release != nil {
+		p.release()
+	}
+	return nil
+}
+
+func (a ViewActions) drawPlayerArtwork(c *ui.Context, e ui.Element, artwork ui.ImageSource) {
+	bitmap, _ := artwork.(*ui.Bitmap)
+	painted := a.artworkPlayerPainted
+	var lifetime *nativePlayerArtworkPaint
+	if bitmap != nil && painted != nil {
+		lifetime = ui.Local(e, "player-artwork", func() nativePlayerArtworkPaint { return nativePlayerArtworkPaint{} })
+	}
+	a.drawArtwork(c, e, func(p *ui.Painter, r ui.Rect) {
+		if lifetime != nil && lifetime.release == nil {
+			lifetime.release = painted(bitmap)
+		}
+		p.Image(artwork, r, ui.Cover)
 	})
 }
 
@@ -2585,7 +2620,7 @@ func nativePlayerBarContent(c *ui.Context, m *UIModel, a ViewActions, p nativePa
 				// immersive mode it is where the cover flies back to; into
 				// it, the cover leaves from the old one, so the new one
 				// takes no part (else, flying, it would claim the match).
-				art := nativePlayerArtwork(c.Key(m.immersiveAt), m.Current.Artwork, 56, tokenRadiusArt, a, p)
+				art := nativePlayerBarArtwork(c.Key(m.immersiveAt), m.Current.Artwork, 56, tokenRadiusArt, a, p)
 				if !m.Immersive {
 					art.Transition(nativeFlight(nativeMatch(nativeCoverMatch{"player-bar"})))
 				}
@@ -2719,7 +2754,7 @@ func nativeMiniPlayer(c *ui.Context, m *UIModel, a ViewActions, p nativePalette)
 			})
 			ui.Row(c).Grow(1).PaddingX(4).Gap(4).AlignItems(ui.Center).Children(func() {
 				info := ui.ButtonBase(c).Grow(1).MinWidth(0).Height(48).Padding(4).Gap(8).Justify(ui.Start).Radius(tokenRadiusControl).Label(a.Tr("shellOpenNowPlaying")).Children(func() {
-					nativePlayerArtwork(c, m.Current.Artwork, 40, tokenRadiusArt, a, p)
+					nativePlayerBarArtwork(c, m.Current.Artwork, 40, tokenRadiusArt, a, p)
 					nativeTrackCaption(c, m, a, p)
 				})
 				if info.Clicked() {
@@ -3915,7 +3950,7 @@ const nativeWashHeight = 320
 func nativeCoverBlur(c *ui.Context, a ViewActions, artwork ui.ImageSource) ui.Element {
 	layer := ui.Box(c).Absolute().Left(0).Top(0).WidthPercent(25).Effect(backdropLayer{}).PassThrough().Transition(nativeFadeLong)
 	layer.Children(func() {
-		a.drawArtwork(c, ui.Box(c).Fill().Blur(17.5).PassThrough(), func(paint *ui.Painter, r ui.Rect) { paint.Image(artwork, r, ui.Cover) })
+		a.drawPlayerArtwork(c, ui.Box(c.Key(artwork)).Fill().Blur(17.5).PassThrough(), artwork)
 	})
 	return layer
 }

@@ -5,6 +5,8 @@ import (
 	"context"
 	"slices"
 	"time"
+
+	"ytmgo/internal/downloads"
 )
 
 const (
@@ -224,7 +226,8 @@ func (c *artworkCache) startQueued() {
 	if c.ctx.Err() != nil {
 		return
 	}
-	c.expireGrace(time.Now())
+	now := time.Now()
+	c.expireGrace(now)
 	covers := c.currentCovers()
 	c.queue = slices.DeleteFunc(c.queue, func(d artDemand) bool { return !d.matches(covers) })
 	work := c.work(true)
@@ -236,6 +239,9 @@ func (c *artworkCache) startQueued() {
 		}
 		d := c.queue[index]
 		c.queue = slices.Delete(c.queue, index, index+1)
+		if c.skipArtworkLoad(d, covers, now) {
+			continue
+		}
 		pool := c.admissionPool(d)
 		e := pool.entries[d.artRequest]
 		if e == nil {
@@ -257,6 +263,59 @@ func (c *artworkCache) startQueued() {
 	}
 	c.scheduleGrace(c.reclaimGrace())
 	c.startDecoders()
+}
+
+func (c *artworkCache) skipArtworkLoad(d artDemand, covers *downloads.CoverIndex, now time.Time) bool {
+	pool := c.pool(d.artRequest)
+	e := pool.entries[d.artRequest]
+	if e == nil {
+		return false
+	}
+	if e.cancel != nil || e.bitmap != nil || now.Before(e.retryAt) {
+		return true
+	}
+	if d.priority != artPrefetch {
+		return false
+	}
+	if e.prefetchUncacheable {
+		return true
+	}
+	charge := e.prefetchDeferredBytes
+	if charge == 0 {
+		return false
+	}
+	_, freed, fits := pool.renditionSpace(charge, c.visible, e)
+	return !fits || !c.canMakeArtworkRoom(charge, freed, false, covers, now)
+}
+
+// Plan evictions before making any changes. The completed load still owns
+// keep even after it stops being marked in flight.
+func (p *artworkPool) renditionSpace(charge int, visible map[artRequest]bool, keep *artEntry) (victims []artRequest, freed int, fits bool) {
+	needed := p.bytes + charge - p.budget
+	if needed <= 0 {
+		return nil, 0, true
+	}
+	if charge > p.budget {
+		return nil, 0, false
+	}
+	var available int
+	for key, e := range p.entries {
+		if e != keep && e.bytes > 0 && e.cancel == nil && !visible[key] {
+			victims = append(victims, key)
+			available += e.bytes
+		}
+	}
+	if available < needed {
+		return nil, 0, false
+	}
+	slices.SortFunc(victims, func(a, b artRequest) int { return cmp.Compare(p.entries[a].used, p.entries[b].used) })
+	for i, key := range victims {
+		freed += p.entries[key].bytes
+		if freed >= needed {
+			return victims[:i+1], freed, true
+		}
+	}
+	return nil, 0, false
 }
 
 type artworkDecodeWaiter struct {

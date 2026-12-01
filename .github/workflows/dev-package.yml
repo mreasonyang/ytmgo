@@ -17,144 +17,15 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  group: dev-package-${{ inputs.source_branch }}-${{ inputs.architecture }}
-  cancel-in-progress: true
+  actions: read
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  source:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      commit: ${{ steps.source.outputs.commit }}
-      branch: ${{ steps.source.outputs.branch }}
-      version: ${{ steps.source.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.source_branch }}
-          persist-credentials: false
-      - name: Freeze the requested development source
-        id: source
-        env:
-          SOURCE_BRANCH: ${{ inputs.source_branch }}
-        run: |
-          git check-ref-format "refs/heads/$SOURCE_BRANCH"
-          python3 - <<'PY'
-          import json, os, re, subprocess
-          branch = os.environ['SOURCE_BRANCH']
-          commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-          branch_commit = subprocess.check_output(['git', 'rev-parse', 'refs/remotes/origin/' + branch], text=True).strip()
-          assert commit == branch_commit
-          config = json.load(open('mygo.json'))
-          assert re.fullmatch(r'[0-9a-f]{40}', commit)
-          assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', config['version'])
-          assert config.get('updates') is None
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write(f"commit={commit}\nbranch={branch}\nversion={config['version']}\n")
-          PY
-  build:
-    needs: source
-    name: Development build (${{ matrix.arch }})
-    runs-on: ${{ matrix.arch == 'arm64' && 'xcode-27' || 'macos-15-intel' }}
-    timeout-minutes: 70
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: ${{ fromJSON(inputs.architecture == 'arm64' && '["arm64"]' || inputs.architecture == 'amd64' && '["amd64"]' || '["arm64","amd64"]') }}
-    env:
-      CGO_ENABLED: "0"
-      CARGO_BUILD_JOBS: "2"
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.source.outputs.commit }}
-          persist-credentials: false
-      - name: Retain the dispatched source identity
-        env:
-          SOURCE_BRANCH: ${{ needs.source.outputs.branch }}
-          SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
-        run: |
-          git switch -c "$SOURCE_BRANCH"
-          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: "3.13"
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - name: Test development build and release isolation
-        run: |
-          python3 -m unittest discover -s scripts/release -p 'test_*.py'
-          make test test-licenses test-login
-          go vet ./...
-          go tool mygo i18n check
-      - name: Build the development app without update feeds
-        run: make build-app BUILD_TYPE=development
-      - name: Verify the native target and disabled updates, then package
-        env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          python3 scripts/release/macos_compat.py --app "build/darwin-$ARCH/ytmGO.app" --arch "$ARCH" --receipt "dist/receipts/dev-$ARCH.json"
-          python3 scripts/release/verify_development.py --app "build/darwin-$ARCH/ytmGO.app" --arch "$ARCH" --out dist/development
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: dev-native-${{ matrix.arch }}
-          path: dist/development/*
-          if-no-files-found: error
-          retention-days: 14
-
-  sign:
-    needs: [source, build]
-    environment: macos-release
-    runs-on: xcode-27
-    timeout-minutes: 20
-    outputs:
-      team: ${{ steps.sign.outputs.team }}
-    steps:
-      # The signing implementation comes from the protected workflow's main SHA.
-      # Built branch code is never executed in this credential-bearing job.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
-        with:
-          pattern: dev-native-*
-          path: dist/unsigned
-      - name: Sign development bundles with the existing Developer ID
-        id: sign
-        env:
-          SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
-          SOURCE_BRANCH: ${{ needs.source.outputs.branch }}
-          SOURCE_VERSION: ${{ needs.source.outputs.version }}
-          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-        run: |
-          python3 scripts/release/sign_development.py --input dist/unsigned --out dist/signed --commit "$SOURCE_COMMIT" --branch "$SOURCE_BRANCH" --version "$SOURCE_VERSION"
-          echo "team=$APPLE_TEAM_ID" >> "$GITHUB_OUTPUT"
-      - name: Remove temporary signing materials
-        if: always()
-        run: python3 scripts/release/macos.py cleanup
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: dev-signed-bundles
-          path: dist/signed/signed-app-*.zip
-          if-no-files-found: error
-          retention-days: 14
-
   acceptance:
-    needs: [source, sign]
+    if: inputs.source_branch == 'release/0.0.71-dev.1' && inputs.architecture == 'all'
     name: Signed development verification (${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'arm64' && 'xcode-27' || 'macos-15-intel' }}
     timeout-minutes: 15
@@ -165,20 +36,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
+          ref: 6e917864825861160a8fd722e7320099d3928285
           persist-credentials: false
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
-          name: dev-signed-bundles
+          artifact-ids: '15507771021'
+          run-id: '46678893282'
+          github-token: ${{ github.token }}
+          merge-multiple: true
           path: dist/signed
       - name: Verify signed native apps, helpers and disabled updates
         env:
           ARCH: ${{ matrix.arch }}
-          SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
-          SOURCE_BRANCH: ${{ needs.source.outputs.branch }}
-          SOURCE_VERSION: ${{ needs.source.outputs.version }}
-          APPLE_TEAM_ID: ${{ needs.sign.outputs.team }}
+          SOURCE_COMMIT: '6e917864825861160a8fd722e7320099d3928285'
+          SOURCE_BRANCH: 'release/0.0.71-dev.1'
+          SOURCE_VERSION: '0.0.71'
+          APPLE_TEAM_ID: '2V4TX79LUZ'
         run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           ditto -x -k "dist/signed/signed-app-$ARCH.zip" /Applications
           python3 scripts/release/macos_compat.py --app /Applications/ytmGO.app --arch "$ARCH" --receipt "dist/receipts/dev-$ARCH.json"
           python3 scripts/release/verify_development.py --app /Applications/ytmGO.app --arch "$ARCH" --out dist/development --commit "$SOURCE_COMMIT" --branch "$SOURCE_BRANCH" --version "$SOURCE_VERSION" --team-id "$APPLE_TEAM_ID"

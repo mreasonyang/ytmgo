@@ -228,13 +228,13 @@ make dev
 
 `make build` 和 `make build-app` 默认生成开发包：二进制不接入更新源，“关于”和设置显示 `DEV`、源码分支与提交（本地有修改时还显示 `dirty`）。`mygo.json` 记录下一开发目标版本：正式版为 `0.0.64` 时，开发版显示 `0.0.65 DEV`；每次成功发布后应推进该目标版本。`--build-info` 返回结构化构建身份。打包的开发版继续使用现有账号与偏好存储。正式构建必须显式设置 `RELEASE_VERSION`，执行 `scripts/release/publish.py configure`，再运行 `make build-app BUILD_TYPE=release`；CI 会自动完成这些步骤。正式更新源位于 `scripts/release/update-source.json`。
 
-CI 开发包可在 **Actions → Development macOS package → Run workflow** 中选择源码分支和架构，或运行：
+Pikroo 执行原生播放和登录测试。在已配置的 Pikroo 主设备上，从受信检出运行下面的命令即可生成并保存 macOS 测试包。
 
 ```sh
-gh workflow run dev-package.yml --repo mreasonyang/ytmgo --ref app-guidebook-redesign -f architecture=arm64
+python3 scripts/ci/dev_package.py --ref HEAD --arch arm64
 ```
 
-Intel 使用 `architecture=amd64`，两种架构使用 `architecture=all`。完成后从该运行的 **Artifacts** 下载 ZIP、源码回执和校验和。开发包采用 ad-hoc 签名，未公证；工作流只有仓库只读权限，不接收签名密钥，会验证更新已禁用，不创建 GitHub Release，也不修改正式更新源。
+Intel 选择 `--arch amd64`，两种架构选择 `--arch all`。每个通过原生验收的版本都包含 Developer ID 签名 ZIP、构建回执和 SHA-256 校验文件，可按提交或运行 ID 查找。开发包关闭更新，与正式版共用账号存储。[Pikroo CI、执行机配置与下载](docs/PIKROO_CI.md)
 
 执行 `make build` 会按当前宿主机系统与架构准备 `build/runtime`、`build/login` 和 `build/legal`，并根据 `mygo.json` 中的版本号输出至 `build/<os>-<arch>/`：
 
@@ -242,7 +242,7 @@ Intel 使用 `architecture=amd64`，两种架构使用 `architecture=all`。完�
 - **Linux（`linux/amd64`）：** 生成 `build/linux-amd64/ytmgo` 与 `build/linux-amd64/ytmgo_<version>_amd64.deb`（在 Linux 上可直接执行 `./build/linux-amd64/ytmgo` 启动）。
 - **Windows（`windows/amd64`）：** 生成 `build/windows-amd64/ytmGO.exe` 与 `build/windows-amd64/ytmgo-setup-<version>-amd64.exe`（在 Windows 上可执行 `.\build\windows-amd64\ytmGO.exe` 启动）。
 
-如需通过 GitHub Actions 执行跨平台测试打包、Developer ID 签名、Apple 公证及发布签名更新源，请参见 [macOS Actions 配置指南](docs/MACOS_ACTIONS.md) 与 [Windows 和 Linux 发布说明](docs/DESKTOP_RELEASES.md)。
+如需通过 GitHub Actions 构建正式安装包、执行 Developer ID 签名、Apple 公证及发布签名更新源，请参见 [macOS Actions 配置指南](docs/MACOS_ACTIONS.md) 与 [Windows 和 Linux 发布说明](docs/DESKTOP_RELEASES.md)。
 
 各平台打包后的主程序均支持不启动音乐界面、不访问账号存储的命令行维护参数（以下以 macOS 安装路径为例；Linux 可使用 `/opt/ytmgo/ytmgo` 或 `./ytmgo`，Windows 可使用 `ytmGO.exe`）：
 

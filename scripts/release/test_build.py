@@ -31,6 +31,18 @@ class BuildTests(unittest.TestCase):
         if args[0] == "status": return ""
         self.fail("unexpected git operation")
 
+    def test_pikroo_development_requires_a_frozen_commit_without_git(self):
+        context = {"PIKROO_CI_RUN_ID": "fixture", "PIKROO_CI_COMMIT": "b" * 40}
+        with patch.object(build, "ROOT", self.root), patch.object(build, "git", side_effect=AssertionError), \
+                patch.dict(os.environ, context, clear=True):
+            flags = build.build_environment("development", None)["MYGO_LDFLAGS"]
+            self.assertIn("main.buildCommit=" + "b" * 40, flags)
+            self.assertIn("main.buildBranch=HEAD", flags)
+            self.assertIn("main.buildDirty=false", flags)
+            del os.environ["PIKROO_CI_COMMIT"]
+            with self.assertRaisesRegex(ValueError, "source identity"):
+                build.build_environment("development", None)
+
     def test_development_clears_feed_even_with_saved_release_config_and_custom_flags(self):
         (self.root / "mygo.json").write_text(json.dumps(release_config(self.base, "0.0.65")))
         with patch.object(build, "ROOT", self.root), patch.object(build, "git", side_effect=self.git), \

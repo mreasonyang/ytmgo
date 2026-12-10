@@ -1,6 +1,7 @@
 .PHONY: dev runtime login licenses check-licenses test-licenses build build-app test test-runtime test-login check
 
 BUILD_TYPE ?= development
+PYTHON ?= python3
 
 LOGIN_OS := $(shell go env GOOS)
 ifeq ($(LOGIN_OS),darwin)
@@ -13,41 +14,41 @@ dev: runtime login
 	YTMGO_RUNTIME_DIR="$(CURDIR)/build/runtime" YTMGO_LOGIN_HELPER="$(LOGIN_HELPER)" go tool mygo dev
 
 runtime:
-	python3 scripts/runtime/prepare.py
+	"$(PYTHON)" scripts/runtime/prepare.py
 
 login:
-	python3 scripts/login/prepare.py
+	"$(PYTHON)" scripts/login/prepare.py
 
 licenses: runtime login
-	python3 scripts/licensing/prepare.py
+	"$(PYTHON)" scripts/licensing/prepare.py
 
 check-licenses: licenses
-	python3 scripts/licensing/prepare.py --verify
+	"$(PYTHON)" scripts/licensing/prepare.py --verify
 
 test-licenses:
-	python3 -m unittest discover -s scripts/licensing -p 'test_*.py'
+	"$(PYTHON)" -m unittest discover -s scripts/licensing -p 'test_*.py'
 
 build: licenses
-	python3 scripts/login/prepare.py --verify
-	python3 scripts/release/build.py --kind $(BUILD_TYPE)
-	python3 scripts/licensing/prepare.py --verify-build
+	"$(PYTHON)" scripts/login/prepare.py --verify
+	"$(PYTHON)" scripts/release/build.py --kind $(BUILD_TYPE)
+	"$(PYTHON)" scripts/licensing/prepare.py --verify-build
 
 build-app: licenses
-	python3 scripts/login/prepare.py --verify
-	python3 scripts/release/build.py --kind $(BUILD_TYPE) --skip-dmg
-	python3 scripts/licensing/prepare.py --verify-build
+	"$(PYTHON)" scripts/login/prepare.py --verify
+	"$(PYTHON)" scripts/release/build.py --kind $(BUILD_TYPE) --skip-dmg
+	"$(PYTHON)" scripts/licensing/prepare.py --verify-build
 	CGO_ENABLED=0 go build -o build/release/update-package ./cmd/update-package
 
 test:
 	go test ./...
 
 test-runtime: runtime
-	python3 scripts/runtime/test_runtime_manifest.py
-	python3 scripts/runtime/test_protocol_version.py
-	python3 scripts/runtime/run_tests.py
+	"$(PYTHON)" scripts/runtime/test_runtime_manifest.py
+	"$(PYTHON)" scripts/runtime/test_protocol_version.py
+	"$(PYTHON)" scripts/runtime/run_tests.py
 
 test-login:
-	python3 -m unittest discover -s scripts/login -p 'test_*.py'
+	"$(PYTHON)" -m unittest discover -s scripts/login -p 'test_*.py'
 
 check: test test-runtime test-login test-licenses check-licenses
 	go vet ./...

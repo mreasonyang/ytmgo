@@ -41,6 +41,7 @@ def verify_signature(app, team=None):
 def identity(app, config, commit, branch, team=None):
     plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     executable = app / "Contents/MacOS/ytmGO"
+    verify_signature(app, team)
     code, reply = run([executable, "--build-info"])
     info = json.loads(reply)
     version = config["version"]
@@ -51,7 +52,6 @@ def identity(app, config, commit, branch, team=None):
             or plist.get("CFBundleShortVersionString") != version
             or plist.get("CFBundleVersion") != info.get("build_number")):
         raise DevelopmentError("Development build identity or update isolation mismatch")
-    verify_signature(app, team)
     for flag in ("--check-for-updates", "--install-update"):
         code, reply = run([executable, flag])
         result = json.loads(reply)
@@ -81,29 +81,38 @@ def main():
     config = json.loads((ROOT / "mygo.json").read_text())
     if args.version:
         config["version"] = args.version
-    code, commit = run(["git", "-C", ROOT, "rev-parse", "HEAD"])
-    commit = commit.decode().strip()
-    if code or not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise DevelopmentError("Development source revision unavailable")
-    code, branch = run(["git", "-C", ROOT, "rev-parse", "--abbrev-ref", "HEAD"])
-    if code:
-        raise DevelopmentError("Development source branch unavailable")
-    commit = args.commit or commit
-    branch = args.branch or branch.decode().strip()
+    commit, branch = args.commit, args.branch
+    if commit is None:
+        code, output = run(["git", "-C", ROOT, "rev-parse", "HEAD"])
+        if code:
+            raise DevelopmentError("Development source revision unavailable")
+        commit = output.decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise DevelopmentError("Invalid development commit")
+    if branch is None:
+        code, output = run(["git", "-C", ROOT, "rev-parse", "--abbrev-ref", "HEAD"])
+        if code:
+            raise DevelopmentError("Development source branch unavailable")
+        branch = output.decode().strip()
     info = identity(args.app, config, commit, branch, args.team_id)
-    args.out.mkdir(parents=True, exist_ok=False)
-    archive = args.out / ("ytmgo-" + info["version"] + "-dev-" + commit[:12] + "-darwin-" + args.arch + ".zip")
-    code, _ = run(["ditto", "-c", "-k", "--keepParent", args.app, archive])
+    package(args.app, args.arch, args.out, info, args.team_id)
+
+
+def package(app, arch, out, info, team):
+    commit = info["commit"]
+    out.mkdir(parents=True, exist_ok=False)
+    archive = out / ("ytmgo-" + info["version"] + "-dev-" + commit[:12] + "-darwin-" + arch + ".zip")
+    code, _ = run(["ditto", "-c", "-k", "--keepParent", app, archive])
     if code:
         raise DevelopmentError("Development archive creation failed")
-    receipt = args.out / "build.json"
-    receipt.write_text(json.dumps({"build": info, "architecture": args.arch,
+    receipt = out / "build.json"
+    receipt.write_text(json.dumps({"build": info, "architecture": arch,
         "artifact_only": True, "code_signature_verified": True,
-        "developer_id_signed": args.team_id is not None, "team_identifier": args.team_id,
+        "developer_id_signed": team is not None, "team_identifier": team,
         "notarized": False,
         "archive": archive.name, "archive_sha256": sha(archive),
-        "run_id": os.environ.get("GITHUB_RUN_ID", "local")}, indent=2) + "\n")
-    (args.out / "SHA256SUMS").write_text("".join(sha(path) + "  " + path.name + "\n" for path in (archive, receipt)))
+        "run_id": os.environ.get("PIKROO_CI_RUN_ID") or os.environ.get("GITHUB_RUN_ID", "local")}, indent=2) + "\n")
+    (out / "SHA256SUMS").write_text("".join(sha(path) + "  " + path.name + "\n" for path in (archive, receipt)))
     print("Verified development artifact; updates disabled; no release publication")
 
 

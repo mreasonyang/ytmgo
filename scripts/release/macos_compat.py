@@ -19,8 +19,9 @@ def version_tuple(value):
     return tuple((list(map(int, value.split("."))) + [0, 0])[:3])
 
 
-def inspect(app, arch, minimum):
-    config = json.loads((macos.ROOT / "mygo.json").read_text())
+def inspect(app, arch, minimum, config=None):
+    if config is None:
+        config = json.loads((macos.ROOT / "mygo.json").read_text())
     plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     if (plist.get("CFBundleShortVersionString") != config["version"].split("-", 1)[0]
             or version_tuple(plist.get("LSMinimumSystemVersion", "")) != version_tuple(minimum)):
@@ -48,6 +49,20 @@ def inspect(app, arch, minimum):
     return records
 
 
+def check_helpers(app):
+    resources = app / "Contents/Resources"
+    macos.run([resources / "runtime/ytmgo-playback-host", "check"], "Native script host check")
+    macos.run([resources / "runtime/ffmpeg", "-version"], "Native decoder check")
+    login = resources / "login"
+    manifest = json.loads((login / "manifest.json").read_text())
+    helper = (login / manifest["executable"]).resolve()
+    if not helper.is_relative_to(login.resolve()):
+        raise macos.PackageError("Invalid login helper path")
+    reply = macos.run([helper], "Native login helper check", capture=True, input_bytes=b"")
+    if json.loads(reply).get("status") != "cancelled":
+        raise macos.PackageError("Native login helper protocol mismatch")
+
+
 def smoke(app, arch, signed):
     # Popen changes cwd to the bundle's parent; relative executable paths would
     # otherwise repeat the build directory and fail before launching the app.
@@ -66,13 +81,7 @@ def smoke(app, arch, signed):
     config = json.loads((macos.ROOT / "mygo.json").read_text())
     if macos.run([executable, "--version"], "Native app CLI", capture=True).decode().strip() != config["version"]:
         raise macos.PackageError("Native app CLI version mismatch")
-    resources = app / "Contents/Resources"
-    macos.run([resources / "runtime/ytmgo-playback-host", "check"], "Native script host check")
-    macos.run([resources / "runtime/ffmpeg", "-version"], "Native decoder check")
-    login = json.loads((resources / "login/manifest.json").read_text())
-    reply = macos.run([resources / "login" / login["executable"]], "Native login helper check", capture=True, input_bytes=b"")
-    if json.loads(reply).get("status") != "cancelled":
-        raise macos.PackageError("Native login helper protocol mismatch")
+    check_helpers(app)
     process = subprocess.Popen([str(executable)], cwd=app.parent, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -111,7 +120,7 @@ def main():
             smoke(args.app, args.arch, args.signed)
         stage = "receipt generation"
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
-        args.receipt.write_text(json.dumps({"version": cfg["version"], "commit": os.environ.get("GITHUB_SHA", "local"),
+        args.receipt.write_text(json.dumps({"version": cfg["version"], "commit": os.environ.get("PIKROO_CI_COMMIT") or os.environ.get("GITHUB_SHA", "local"),
             "architecture": args.arch, "minimum_macos": cfg["macos"]["minimumSystemVersion"],
             "host_macos": platform.mac_ver()[0], "native_smoke": args.smoke,
             "signed": args.signed, "archive_sha256": macos.digest(args.archive) if args.archive else None, "binaries": records}, indent=2) + "\n")

@@ -1,0 +1,192 @@
+{
+  "workflows": {
+    "native": {
+      "jobs": [
+        {
+          "id": "playback",
+          "matrix": [
+            {"os": "darwin", "arch": "arm64", "labels": ["ytmgo-build"]},
+            {"os": "linux", "arch": "amd64", "labels": ["ytmgo-build"]},
+            {"os": "windows", "arch": "amd64", "labels": ["ytmgo-build"]}
+          ],
+          "timeout_seconds": 2700,
+          "steps": [
+            {"tool": "python", "args": ["scripts/ci/native.py", "playback"]}
+          ]
+        },
+        {
+          "id": "login",
+          "matrix": [
+            {"os": "darwin", "arch": "arm64", "labels": ["ytmgo-build"]},
+            {"os": "linux", "arch": "amd64", "labels": ["ytmgo-build"]},
+            {"os": "windows", "arch": "amd64", "labels": ["ytmgo-build"]}
+          ],
+          "timeout_seconds": 2100,
+          "steps": [
+            {"tool": "python", "args": ["scripts/ci/native.py", "login"]}
+          ]
+        },
+        {
+          "id": "release-tests",
+          "matrix": [
+            {"os": "linux", "arch": "amd64", "labels": ["ytmgo-build"]}
+          ],
+          "timeout_seconds": 300,
+          "steps": [
+            {"tool": "python", "args": ["-m", "unittest", "discover", "-s", "scripts/release", "-p", "test_*.py"]}
+          ]
+        }
+      ]
+    },
+    "login-macos-intel": {
+      "jobs": [{
+        "id": "login",
+        "matrix": [{"os": "darwin", "arch": "amd64", "labels": ["ytmgo-build"]}],
+        "timeout_seconds": 2100,
+        "steps": [{"tool": "python", "args": ["scripts/ci/native.py", "login"]}]
+      }]
+    },
+    "macos-network": {
+      "jobs": [
+        {
+          "id": "probe",
+          "matrix": [
+            {"os": "darwin", "arch": "arm64", "labels": ["ytmgo-build"]}
+          ],
+          "timeout_seconds": 240,
+          "steps": [
+            {"tool": "python", "args": ["scripts/runtime/probe_network.py"]}
+          ]
+        }
+      ]
+    },
+    "dev-macos-arm64": {
+      "jobs": [
+        {
+          "id": "build",
+          "matrix": [
+            {"os": "darwin", "arch": "arm64", "labels": ["ytmgo-build"]}
+          ],
+          "timeout_seconds": 4200,
+          "steps": [
+            {"tool": "python", "args": ["scripts/ci/native.py", "development", "arm64"]}
+          ],
+          "artifacts": ["dist/unsigned/*.zip", "dist/unsigned/build.json"]
+        },
+        {
+          "id": "sign",
+          "matrix": [
+            {"os": "darwin", "arch": "arm64", "labels": ["ytmgo-sign"]}
+          ],
+          "timeout_seconds": 1200,
+          "steps": [
+            {"tool": "ytmgo-sign", "args": ["arm64"]}
+          ],
+          "needs": ["build"],
+          "inputs": [
+            {
+              "from": "build",
+              "target": {"os": "darwin", "arch": "arm64"},
+              "files": ["dist/unsigned/*.zip", "dist/unsigned/build.json"],
+              "into": "incoming"
+            }
+          ],
+          "artifacts": ["dist/signed/signed-app.zip"]
+        },
+        {
+          "id": "accept",
+          "matrix": [
+            {"os": "darwin", "arch": "arm64", "labels": ["ytmgo-build"]}
+          ],
+          "timeout_seconds": 900,
+          "steps": [
+            {"tool": "ytmgo-accept", "args": ["arm64"]}
+          ],
+          "needs": ["sign"],
+          "inputs": [
+            {
+              "from": "sign",
+              "target": {"os": "darwin", "arch": "arm64"},
+              "files": ["dist/signed/signed-app.zip"],
+              "into": "incoming"
+            }
+          ],
+          "artifacts": ["dist/development/*.zip", "dist/development/build.json", "dist/development/SHA256SUMS"]
+        }
+      ],
+      "releases": {
+        "test-package": {
+          "format": "generic",
+          "package": "ytmgo-dev-darwin-arm64",
+          "version": "{run_id}",
+          "job": "accept",
+          "files": ["dist/development/*.zip", "dist/development/build.json", "dist/development/SHA256SUMS"]
+        }
+      }
+    },
+    "dev-macos-amd64": {
+      "jobs": [
+        {
+          "id": "build",
+          "matrix": [
+            {"os": "darwin", "arch": "amd64", "labels": ["ytmgo-build"]}
+          ],
+          "timeout_seconds": 4200,
+          "steps": [
+            {"tool": "python", "args": ["scripts/ci/native.py", "development", "amd64"]}
+          ],
+          "artifacts": ["dist/unsigned/*.zip", "dist/unsigned/build.json"]
+        },
+        {
+          "id": "sign",
+          "matrix": [
+            {"os": "darwin", "arch": "arm64", "labels": ["ytmgo-sign"]}
+          ],
+          "timeout_seconds": 1200,
+          "steps": [
+            {"tool": "ytmgo-sign", "args": ["amd64"]}
+          ],
+          "needs": ["build"],
+          "inputs": [
+            {
+              "from": "build",
+              "target": {"os": "darwin", "arch": "amd64"},
+              "files": ["dist/unsigned/*.zip", "dist/unsigned/build.json"],
+              "into": "incoming"
+            }
+          ],
+          "artifacts": ["dist/signed/signed-app.zip"]
+        },
+        {
+          "id": "accept",
+          "matrix": [
+            {"os": "darwin", "arch": "amd64", "labels": ["ytmgo-build"]}
+          ],
+          "timeout_seconds": 900,
+          "steps": [
+            {"tool": "ytmgo-accept", "args": ["amd64"]}
+          ],
+          "needs": ["sign"],
+          "inputs": [
+            {
+              "from": "sign",
+              "target": {"os": "darwin", "arch": "arm64"},
+              "files": ["dist/signed/signed-app.zip"],
+              "into": "incoming"
+            }
+          ],
+          "artifacts": ["dist/development/*.zip", "dist/development/build.json", "dist/development/SHA256SUMS"]
+        }
+      ],
+      "releases": {
+        "test-package": {
+          "format": "generic",
+          "package": "ytmgo-dev-darwin-amd64",
+          "version": "{run_id}",
+          "job": "accept",
+          "files": ["dist/development/*.zip", "dist/development/build.json", "dist/development/SHA256SUMS"]
+        }
+      }
+    }
+  }
+}

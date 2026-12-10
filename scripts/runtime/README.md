@@ -97,8 +97,7 @@ python3 scripts/runtime/run_tests.py
 
 The last command runs only offline native protocol/DOM fixtures and streaming
 unit tests. It never resolves a track, starts FFmpeg or opens an audio device.
-Linux runs it under `xvfb-run -a dbus-run-session --`. The three-platform
-`native-playback.yml` workflow performs these checks without credentials.
+Linux runs it under `xvfb-run -a dbus-run-session --`. The `playback` job in the three-platform Pikroo `native` workflow runs these checks. [Runner setup](../../docs/PIKROO_CI.md)
 
 Public anonymous initialization tests are separately opt-in through
 `YTMGO_TEST_ANONYMOUS_WARM=1` and `YTMGO_TEST_NATIVE_HOST`. They exercise public

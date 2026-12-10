@@ -171,12 +171,16 @@ def import_identity(directory):
     certificate.unlink()
     run(["security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
          "-s", "-k", keychain_password, keychain], "Signing key access configuration")
+    return signing_identity(keychain, team), keychain
+
+
+def signing_identity(keychain, team):
     identities = run(["security", "find-identity", "-v", "-p", "codesigning", keychain],
                      "Signing identity lookup", capture=True).decode()
     matches = re.findall(r'\b([A-F0-9]{40}) "Developer ID Application: [^"\n]+ \(' + team + r'\)"', identities)
     if len(matches) != 1:
         raise PackageError("Expected exactly one valid Developer ID Application identity for APPLE_TEAM_ID")
-    return matches[0], keychain
+    return matches[0]
 
 
 def macho_files(app):

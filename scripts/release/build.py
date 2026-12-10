@@ -24,11 +24,16 @@ def git(*args):
 
 def build_environment(kind, release_version):
     config = json.loads((ROOT / "mygo.json").read_text())
-    commit = git("rev-parse", "HEAD")
-    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    if kind == "development" and "PIKROO_CI_RUN_ID" in os.environ:
+        # Pikroo materializes a detached source snapshot without Git metadata.
+        commit = os.environ.get("PIKROO_CI_COMMIT", "")
+        branch, dirty = "HEAD", False
+    else:
+        commit = git("rev-parse", "HEAD")
+        branch = git("rev-parse", "--abbrev-ref", "HEAD")
+        dirty = bool(git("status", "--porcelain", "--untracked-files=normal"))
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[A-Za-z0-9._/-]+", branch):
         raise ValueError("Unsupported source identity")
-    dirty = bool(git("status", "--porcelain", "--untracked-files=normal"))
     if kind == "release":
         if not release_version or not VERSION.fullmatch(release_version) or config["version"] != release_version:
             raise ValueError("Release build requires matching explicit RELEASE_VERSION and configured mygo.json")

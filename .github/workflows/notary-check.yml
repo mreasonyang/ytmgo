@@ -1,10 +1,6 @@
 name: macOS notarization credential check
 
 on:
-  pull_request:
-    paths:
-      - "scripts/release/**"
-      - ".github/workflows/notary-check.yml"
   workflow_dispatch:
 
 permissions:

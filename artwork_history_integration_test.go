@@ -27,7 +27,10 @@ const artworkHistoryPressureCount = 240
 const artworkHistoryBodyBytes = 384 << 10
 
 func TestDesktopArtworkHistoryAfterEviction(t *testing.T) {
-	withDesktopDispatcher(t, 90*time.Second, testDesktopArtworkHistory)
+	// This outer guard includes PNG generation, 290 covers and software
+	// rendering under the race detector. Page loading and recovery still
+	// have their own short deadlines inside the fixture.
+	withDesktopDispatcher(t, 5*time.Minute, testDesktopArtworkHistory)
 }
 
 type artworkHistoryObject = map[string]any

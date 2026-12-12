@@ -290,7 +290,7 @@ scripts/diagnostics/            Safe process-tree physical-footprint collector (
 
 ```sh
 # Race instrumentation makes the full software-rendered UI suite CPU intensive
-go test -race -p 1 -timeout 60m ./...
+go test -race -p 1 -count=1 -timeout 2h ./...
 
 # Match native playback CI, including synthetic audio and video decoder checks
 python3 scripts/ci/native.py playback

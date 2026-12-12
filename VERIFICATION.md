@@ -1,5 +1,85 @@
 # Native playback verification
 
+## Playback, collections and downloads — 2026-12-13 (Asia/Shanghai)
+
+The local acceptance run used macOS arm64, Go 1.27.4, and isolated libraries,
+media and build output. The comparison baseline is `430ce32`. The tested
+application revision is `e26a11c`.
+
+- **Playback and collections** — Click and context-menu tests cover repeated
+  recordings in a playlist, a recommendation and the queue. Shuffle preserves
+  the current occurrence through edits and restart. Old sessions can restore
+  only the order they recorded. Pagination checks exercise raw cursor loops,
+  eight consecutive empty responses, manual retry and separate suggestion
+  cursors. Podcast and episode metadata survive library restore.
+- **Removal and account changes** — Tests cover write failures, stale dialogs,
+  selection changes, a late collection lookup and signing back in before the
+  cancelled worker returns. AppKit fixtures exercise navigation during a
+  collection load and snapshot writes during quit. Playback tests use simulated
+  suspend/resume, including deletion while a resume is pending.
+- **Go checks** — Both the coverage run and the full race run passed in all
+  20 packages containing tests. Each recorded 792 passing top-level tests
+  (2,044 including subtests), 25 conditional skips and no failures. The
+  coverage profile reported 76.1% of statements. Both runs used the bundled
+  decoder, the fixture encoder and the offline native host and DOM fixtures.
+  A previous race run exceeded the artwork subprocess's 90-second guard. The
+  final run used a five-minute process guard, keeping the 8-second page and
+  3-second recovery queue checks. All 240 covers used to force eviction
+  were painted. All 11 sampled 384px covers returned without another request.
+- **Native checks** — `make check`, 134 Python tests and the license resource
+  verification passed. The four locales passed the 300-message consistency
+  check. `scripts/ci/native.py playback --count 3` passed all 13 synthetic
+  audio/video cases in each round. The login helper passed success,
+  cancellation, parent exit and timeout fixtures.
+- **Separate opt-in checks** — Six public catalog tests passed in an empty
+  home directory with no account. A temporary metadata-only check compared
+  the track shelves against the full download list. A 37-track playlist and
+  a 133-track playlist spanning two pages matched in order. A 13-track album
+  excluded 11 related entries. Public results can change. The site fixture
+  produced 20 valid PNGs across four locales and five views. The disk writer
+  helper ran as a subprocess of the multiprocess test.
+- **Scope** — The Go application cross-compiled with `CGO_ENABLED=0` for
+  macOS arm64 and amd64, Linux amd64 and Windows amd64. Native runtime testing
+  was limited to macOS arm64. The Linux window-destruction fixture and the
+  remaining opt-in network and account tests were outside this run. There was
+  no account login to a live service, remote media playback, audio output or
+  physical sleep/wake.
+
+### Local microbenchmarks
+
+The baseline and branch alternated for three rounds on the same machine with
+`GOMAXPROCS=3`. The table reports medians for foreground operations and
+allocated Go heap bytes per operation. System load was high and variable,
+so elapsed times describe this run only.
+
+| Operation | Baseline | Branch | Baseline B/op | Branch B/op |
+| --- | ---: | ---: | ---: | ---: |
+| Clear 1,000 queued downloads | 3,994.735 ms | 1.442 ms | 571,490,912 | 164,152 |
+| Render a 1,000-row download list | 46.362 ms | 0.679 ms | 242,916 | 9,920 |
+| Artwork index hit | 8.811 ms | 0.078 ms | 967,567 | 3,589 |
+| Artwork index miss | 8.994 ms | 0.036 ms | 963,401 | 2,248 |
+| Replace cached artwork | 74.980 ms | 1.066 ms | 6,325,584 | 7,757 |
+
+The desktop clear includes the index change and view refresh for 1,000 queued
+items. A separate file cleanup benchmark created 1,000 directories with two
+small fixture files each. The median commit took 1.022 ms. Background cleanup
+took another 595.904 ms. The list benchmark renders a warm 1440 × 900 MyGo frame
+in memory. The artwork tests use a warm disk index with 5,000 files. A cold
+open or another writer can require scanning the directory.
+
+The baseline used the same benchmarks with adapters for its older UI fixtures.
+Run the branch measurements from the repository root.
+
+```sh
+export GOMAXPROCS=3
+for round in 1 2 3; do
+    go test -p 1 -run '^$' -bench '^BenchmarkDesktopRemoveAllDownloads$' -benchmem -benchtime=1x -count=1 .
+    go test -p 1 -run '^$' -bench '^BenchmarkDownloadListFrame$/^1000$' -benchmem -benchtime=20x -count=1 .
+    go test -p 1 -run '^$' -bench '^BenchmarkArtworkDiskWarm$/^files=5000$' -benchmem -benchtime=10x -count=1 .
+done
+go test -p 1 -run '^$' -bench '^BenchmarkRemoveAllWithFiles$' -benchmem -benchtime=1x -count=3 ./internal/downloads
+```
+
 ## ytmGO v0.0.62 process-tree memory
 
 Measured on Apple Silicon (Mac16,8) with `scripts/diagnostics/measure.py`, summing

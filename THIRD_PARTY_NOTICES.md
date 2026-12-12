@@ -26,6 +26,11 @@ third-party code; the root license does not relicense those portions.
 The JavaScript source versions and integrity checks are pinned in
 `scripts/runtime/native/assets.lock.json`. Build-only tools such as esbuild
 retain their upstream licenses; their executables are not shipped in the app.
+Decoder acceptance uses a separate fixture encoder from the pinned
+[imageio-ffmpeg 0.6.0 wheels](https://pypi.org/project/imageio-ffmpeg/0.6.0/).
+The Python package is BSD-2-Clause. Its bundled FFmpeg executable reports
+its own terms with `-L`. This test tool stays in `build/test-tools` and is
+excluded from the playback runtime and application packages.
 System frameworks and separately installed WebView/GTK/Secret Service runtimes
 remain subject to their vendors' terms and are not relicensed by this project.
 

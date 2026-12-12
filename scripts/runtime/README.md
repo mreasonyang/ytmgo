@@ -95,9 +95,23 @@ python3 -m unittest discover -s scripts/runtime -p 'test_*.py'
 python3 scripts/runtime/run_tests.py
 ```
 
-The last command runs only offline native protocol/DOM fixtures and streaming
-unit tests. It never resolves a track, starts FFmpeg or opens an audio device.
-Linux runs it under `xvfb-run -a dbus-run-session --`. The `playback` job in the three-platform Pikroo `native` workflow runs these checks. [Runner setup](../../docs/PIKROO_CI.md)
+By default the last command runs offline native protocol/DOM fixtures and
+streaming unit tests. To include the decoder acceptance tests used by the
+three-platform Pikroo `playback` job, run the following after preparing the runtime.
+
+```sh
+python3 scripts/runtime/prepare_test_ffmpeg.py
+python3 scripts/runtime/run_tests.py --player --count 1
+```
+
+The first command verifies the SHA-256 of a pinned imageio-ffmpeg 0.6.0
+wheel and stages only its encoder in `build/test-tools`. Alternatively, skip
+that command and set `YTMGO_FIXTURE_FFMPEG` to a local FFmpeg with the fixture
+encoders. This tool creates synthetic media and stays out of the app bundle.
+The tests decode with `build/runtime/ffmpeg`, use local files and loopback
+HTTP fixtures, and leave the audio device closed. Every required decoder
+test must pass on each repetition (1, 3 or 5). Linux runs the test command
+under `xvfb-run -a dbus-run-session --`. [Runner setup](../../docs/PIKROO_CI.md)
 
 Public anonymous initialization tests are separately opt-in through
 `YTMGO_TEST_ANONYMOUS_WARM=1` and `YTMGO_TEST_NATIVE_HOST`. They exercise public

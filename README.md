@@ -92,12 +92,15 @@ From the [latest release](https://github.com/mreasonyang/ytmgo/releases/latest):
 - **Direct Catalogue Access:** Browse **Home**, **Explore**, **Search** (`⌘K` / `Ctrl+K`), **Library** (`⌘L` / `Ctrl+L`), and **Album / Playlist / Artist** pages directly from YouTube Music.
 - **Navigation & Pagination:** Scroll near the end of a page to load continuations automatically. **Back / Forward** history preserves the loaded page data for each visited view. Diagonal trackpad/wheel gestures over horizontal song or album shelves route cleanly to the dominant scroll axis.
 - **Account-Scoped Library Snapshot:** After your signed-in library loads (including paginated continuations), ytmGO saves a local metadata snapshot (`account/library-snapshot.json`) bound to the current encrypted session. On restart, your saved library appears immediately while refreshing in the background; if an update fails, the saved list remains visible with an explicit **Retry** button. Unverified private entries stay disabled while signed out or offline, and signing out or switching accounts clears the snapshot.
+- **Album and playlist downloads** follow the collection's own track list through its final page. Recommendations stay separate. The completion indicator waits for a verified full list. You can leave the page during preparation and return through history to see its progress.
+- **Remove all downloads** applies to the library and tracks shown when you open the confirmation. If the selection changes, open it again. Removing tracks revokes playback access immediately after the index is saved, then deletes the files in the background.
 
 ### Playback & Restart Restoration
 
 - **Transport Controls:** Click any song or collection play button to start listening. Controls include Play/Pause (`Space` inside the app, or `⌘P` / `Ctrl+P`), Previous/Next (`⌘←` / `⌘→` or `Ctrl+Left` / `Ctrl+Right`), seek bar with hover/drag time readout, volume (`⌘↑` / `⌘↓` or `Ctrl+Up` / `Ctrl+Down`), mute (`⇧⌘M` / `Ctrl+Shift+M`, preserving your previous unmuted volume), shuffle, repeat (**Off**, **All**, **One**), Like/Unlike, and right-click context menus (**Play**, **Add to queue**).
 - **Restart Session Restore:** On normal quit (`⌘Q` / `Ctrl+Q`), ytmGO saves your current queue, selected track index, playback position bookmark, volume, and unmuted volume (`playback-session.json`). On the next launch, it restores the queue, track, volume/mute state, and exact position in a **paused** state (publishing paused system Now Playing metadata) until you explicitly press **Play**. Reconnecting a saved account after an offline launch retains the restored paused bookmark; explicit new sign-in or sign-out clears the old queue.
 - **Next-Track Prefetch:** No script host or proof engine is warmed at startup. While a track plays, Go prepares at most the next queued track's stream and initial PCM. The native mixer's end event advances the queue and reuses the prepared decoder. A five-second fallback checks active playback or loading. Random selection, cold start, seeks, queue changes, audio quality changes, and account switches cancel obsolete preparation.
+- **Shuffle** keeps the current song in place and mixes the upcoming tracks. Turning it off restores their original order, including duplicate tracks and edits made while shuffled. Saved queues retain that order across restarts. Choosing **Play** from a queue row's menu starts at that occurrence.
 
 ### Now Playing, Synchronized Lyrics & Video
 
@@ -286,10 +289,14 @@ scripts/diagnostics/            Safe process-tree physical-footprint collector (
 ```
 
 ```sh
-# Race detector across all Go packages
-go test -race ./...
+# Race instrumentation makes the full software-rendered UI suite CPU intensive
+go test -race -p 1 -timeout 60m ./...
 
-# Player unit tests with the prepared runtime
+# Match native playback CI, including synthetic audio and video decoder checks
+python3 scripts/ci/native.py playback
+
+# Player unit tests with the prepared runtime and fixture encoder
+YTMGO_FIXTURE_FFMPEG="$PWD/build/test-tools/fixture-ffmpeg" \
 YTMGO_RUNTIME_DIR="$PWD/build/runtime" go test ./internal/player
 
 # Opt-in live catalogue & playback checks
@@ -301,7 +308,7 @@ YTMGO_RUNTIME_DIR="$PWD/build/runtime" YTMGO_LIVE_PREPARED=1 go test -v -run Tes
 YTMGO_UI_SNAPSHOT_DIR="$PWD/build/native-screenshots" go test -run '^TestNative' .
 ```
 
-Software-renderer layout snapshots test custom-rendered MyGo view geometry deterministically; real-app interaction, audio device output, live network behavior, and whole-app memory measurements are verified and recorded separately.
+The [playback test guide](scripts/runtime/README.md) explains how to supply a local fixture encoder or use the pinned test tool. Software-renderer snapshots check MyGo layout in memory. Real-app interaction, audio device output, live network behavior, and whole-app memory measurements are verified separately.
 
 ---
 

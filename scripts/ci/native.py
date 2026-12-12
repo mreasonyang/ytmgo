@@ -28,7 +28,9 @@ def playback(count):
     tests("runtime")
     tests("licensing")
     run("go", "build", "-o", "build/native-playback-app-check", ".")
-    run(sys.executable, "scripts/runtime/run_tests.py", "--count", count, display=True)
+    if not os.environ.get("YTMGO_FIXTURE_FFMPEG"):
+        run(sys.executable, "scripts/runtime/prepare_test_ffmpeg.py")
+    run(sys.executable, "scripts/runtime/run_tests.py", "--player", "--count", count, display=True)
 
 
 def login():

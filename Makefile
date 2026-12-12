@@ -43,8 +43,7 @@ test:
 	go test ./...
 
 test-runtime: runtime
-	"$(PYTHON)" scripts/runtime/test_runtime_manifest.py
-	"$(PYTHON)" scripts/runtime/test_protocol_version.py
+	"$(PYTHON)" -m unittest discover -s scripts/runtime -p 'test_*.py'
 	"$(PYTHON)" scripts/runtime/run_tests.py
 
 test-login:

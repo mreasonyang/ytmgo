@@ -64,6 +64,8 @@ python3 scripts/ci/dev_package.py --ref my-feature --arch all
 
 复现单个平台的播放问题时，可在该平台的检出运行 `python3 scripts/ci/native.py playback --count 3`（可选 1、3、5 轮），登录测试使用 `python3 scripts/ci/native.py login`。
 
+播放作业会从 PyPI 下载并校验固定版本的 imageio-ffmpeg 测试工具，也可通过 `YTMGO_FIXTURE_FFMPEG` 指定本机编码器。该工具只在 `build/test-tools` 中生成测试用的可执行文件，不随应用分发。验收使用随应用构建的 FFmpeg 解码本地合成音视频，覆盖跳转、重试、卡顿恢复、视频清晰度和取消请求。每轮必须通过全部指定用例，跳过或缺失均会使作业失败。测试无需账号，也不打开音频设备。
+
 出包命令先固定提交，两种架构各有一个运行 ID。它等待签名及原生验收成功，核对 Pikroo 的预检清单并按摘要将 ZIP、`build.json`、`SHA256SUMS` 发布到项目包库。Pikroo 快照没有 Git 分支，应用内分支显示 `HEAD`，回执保留完整提交。开发包使用 Developer ID 签名，关闭更新，且不公证。普通 CI 不会签名或入库。
 
 命令中断后，在主设备用 `python3 scripts/ci/dev_package.py --resume RUN_ID` 接续已提交的运行。使用 `pikroo ci status RUN_ID` 和 `pikroo ci logs RUN_ID` 排查排队及失败。CI 临时产物按保留策略回收，已入库的测试包继续按运行 ID 提供下载。

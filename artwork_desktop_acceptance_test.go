@@ -33,8 +33,8 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if directory := os.Getenv(artworkHistoryFixtureEnv); directory != "" {
-		os.Exit(runArtworkHistoryFixture(m, directory))
+	if directory := os.Getenv(desktopDispatcherEnv); directory != "" {
+		os.Exit(runDesktopDispatcher(m, directory))
 	}
 	directory := os.Getenv("YTMGO_ARTWORK_DESKTOP_ACCEPTANCE_DIR")
 	// A copied QA bundle can be reopened by native automation after quitting.

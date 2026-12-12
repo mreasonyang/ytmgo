@@ -268,8 +268,8 @@ func (a *desktop) restoreAccount(interaction accountsession.Interaction) {
 	}()
 }
 
-// Serial worker plus UI generation gate prevents old account replies from
-// replacing a newer session. Network failures preserve the verified account.
+// Only the account store and its snapshot are serialized. Neither the network
+// nor a synchronous call to the UI may hold work: quit waits for snapshot writes.
 func (a *desktop) updateAccount(session *accountsession.Session, newIdentity bool) {
 	s := &a.accountState
 	if a.accountBusy {
@@ -291,8 +291,6 @@ func (a *desktop) updateAccount(session *accountsession.Session, newIdentity boo
 	previousCredentials, hadCredentials := a.catalog.Credentials()
 	a.invalidate()
 	go func() {
-		s.work.Lock()
-		defer s.work.Unlock()
 		status := catalog.AccountStatus{}
 		credentials := catalog.SessionCredentials{}
 		var err error
@@ -303,6 +301,10 @@ func (a *desktop) updateAccount(session *accountsession.Session, newIdentity boo
 		}
 		if err == nil && newIdentity && !status.LoggedIn {
 			err = accountsession.ErrSession
+		}
+		s.work.Lock()
+		if err == nil {
+			err = ctx.Err()
 		}
 		errorKey := accountErrorMessageKey(err)
 		if err == nil && newIdentity {
@@ -325,16 +327,18 @@ func (a *desktop) updateAccount(session *accountsession.Session, newIdentity boo
 				errorKey = "nativeAccountStorageError"
 			}
 		}
+		libraryScope := s.store.CacheScope()
+		s.work.Unlock()
+
 		var replay accountReplay
 		next := player.AccountSession{LoggedIn: status.LoggedIn, MusicPremium: status.MusicPremium, Cookie: credentials.Cookie, AccountIndex: credentials.AccountIndex, OnBehalfOfUser: credentials.OnBehalfOfUser, Revision: revision}
 		if err == nil {
-			replay, err = a.beforeAccountConfigure(ctx, generation, next, newIdentity, s.store.CacheScope())
+			replay, err = a.beforeAccountConfigure(ctx, generation, next, newIdentity, libraryScope)
 			if err == nil {
 				err = a.configurePlayer(ctx, next)
 			}
 		}
 		configured := err == nil
-		libraryScope := s.store.CacheScope()
 		if err == nil && storageErr != nil {
 			err = storageErr
 		}
@@ -847,8 +851,8 @@ func (a *desktop) signOutConfirmed() {
 		s.work.Lock()
 		storageErr := s.store.Delete(accountsession.AllowPrompt)
 		librarysnapshot.Remove(a.librarySnapshotPath)
-		configureErr := a.configurePlayer(ctx, player.AccountSession{Revision: revision})
 		s.work.Unlock()
+		configureErr := a.configurePlayer(ctx, player.AccountSession{Revision: revision})
 		a.post(func() {
 			accepted, flowErr := s.flow.finish(ctx, generation, a.accountGeneration, nil, func() error { return nil })
 			if !accepted {

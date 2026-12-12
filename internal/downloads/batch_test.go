@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,6 +112,55 @@ func TestExplicitSignOutRevokesAccountEvenIfGuestCannotOpen(t *testing.T) {
 	}
 	if err := m.Switch(Guest, false); err != nil || m.Scope() != Guest {
 		t.Fatal("could not reopen the repaired guest library")
+	}
+}
+
+func TestSignInAgainBeforeForgottenTransferReturns(t *testing.T) {
+	root := t.TempDir()
+	started, release := make(chan struct{}), make(chan struct{})
+	resolve := func(context.Context, string, audioquality.Quality) (Remote, error) {
+		return remoteFixture(audioFixture(), "1", func(ctx context.Context, _ int64) (io.ReadCloser, error) {
+			close(started)
+			<-release // the old worker still has its media file open
+			return nil, ctx.Err()
+		}), nil
+	}
+	m, err := New(t.Context(), root, &testKeys{}, resolve, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	if err := m.Switch(otherLibrary, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Enqueue(otherLibrary, []catalog.Item{song}, audioquality.Best); err != nil {
+		t.Fatal(err)
+	}
+	m.Online(true)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transfer did not start")
+	}
+	if err := m.Switch(Guest, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Switch(otherLibrary, false); err != nil {
+		t.Fatal(err)
+	}
+	if entries := m.Snapshot(); len(entries) != 0 {
+		t.Error("sign-in restored a forgotten download")
+	}
+	if err := m.Enqueue(otherLibrary, []catalog.Item{song}, audioquality.Saver); err != nil {
+		t.Fatal(err)
+	}
+	unblock()
+	m.Close()
+	reopened := offlineLibrary(t, root)
+	if entries := reopened.Snapshot(); len(entries) != 1 || entries[0].Quality != audioquality.Saver {
+		t.Fatal("late transfer cleanup removed the new account index")
 	}
 }
 

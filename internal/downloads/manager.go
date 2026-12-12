@@ -166,7 +166,13 @@ func (m *Manager) load(scope string, selecting bool) error {
 	if err := libraryDirectory(dir); err != nil {
 		return err
 	}
+	// A cancelled transfer can outlive sign-out. Its index must have been
+	// removed before the same account can open a fresh library.
+	forgotten := m.active != nil && m.active.removeAfter == dir
 	b, err := os.ReadFile(filepath.Join(dir, "index.json"))
+	if forgotten && !errors.Is(err, os.ErrNotExist) {
+		return ErrStorage
+	}
 	if !errors.Is(err, os.ErrNotExist) && (err != nil || json.Unmarshal(b, &records) != nil) {
 		return ErrStorage
 	}
@@ -211,6 +217,10 @@ func (m *Manager) load(scope string, selecting bool) error {
 	if selecting {
 		if err := preference.WriteFile(filepath.Join(m.root, "selection"), []byte(scope)); err != nil {
 			return ErrStorage
+		}
+		if forgotten {
+			// The worker may finish deleting its own asset, never a new index.
+			m.active.removeAfter = m.activeDir
 		}
 		m.retireLibrary()
 	}
@@ -280,6 +290,11 @@ func (m *Manager) Switch(scope string, forget bool) error {
 		oldDir := filepath.Join(m.root, oldScope)
 		if m.active != nil && filepath.Dir(m.activeDir) == oldDir {
 			m.active.removeAfter = oldDir
+			// Only the open media file needs to wait for the worker. Retire
+			// the old index now, including its wrapped keys and queue.
+			if err := os.Remove(filepath.Join(oldDir, "index.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return ErrStorage
+			}
 		} else if err := os.RemoveAll(oldDir); err != nil {
 			return ErrStorage
 		}

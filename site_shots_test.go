@@ -149,13 +149,13 @@ func siteFixture(locale string, dark bool) (*UIModel, ViewActions) {
 	// A few songs are downloaded: the library shows its Downloads entry, and
 	// an album not yet downloaded offers to be.
 	a.Download, a.DownloadCollection = func(catalog.Item) {}, func() {}
-	a.DownloadPause, a.DownloadRemove = func(string, bool) {}, func(string) {}
-	m.downloadStates = map[string]downloads.State{}
+	a.DownloadPause, a.DownloadRemove = func(string, bool) {}, func(...string) {}
+	var entries []downloads.Entry
 	for i, n := range []int{1, 4, 5} {
 		size := int64(4_200_000 + i*900_000)
-		m.Downloads = append(m.Downloads, downloads.Entry{Item: songs[n], State: downloads.Complete, Quality: audioquality.Best, Bytes: size, Total: size})
-		m.downloadStates[songs[n].ID] = downloads.Complete
+		entries = append(entries, downloads.Entry{Item: songs[n], State: downloads.Complete, Quality: audioquality.Best, Bytes: size, Total: size})
 	}
+	m.setDownloads(entries, true)
 	return m, a
 }
 

@@ -891,8 +891,8 @@ func TestDialogsComeAndGoAlike(t *testing.T) {
 func TestDownloadsCoverTravelsIntoItsHeader(t *testing.T) {
 	m, a := nativeViewFixture()
 	m.Panel = false
-	m.Downloads = []downloads.Entry{{Item: m.Queue[1], State: downloads.Complete, Quality: audioquality.Standard, Bytes: 1 << 20, Total: 1 << 20}}
-	a.Download, a.DownloadPause, a.DownloadRemove = func(catalog.Item) {}, func(string, bool) {}, func(string) {}
+	m.setDownloads([]downloads.Entry{{Item: m.Queue[1], State: downloads.Complete, Quality: audioquality.Standard, Bytes: 1 << 20, Total: 1 << 20}}, true)
+	a.Download, a.DownloadPause, a.DownloadRemove = func(catalog.Item) {}, func(string, bool) {}, func(...string) {}
 	a.Navigate = func(r string) { m.Route = r; m.Page = catalog.Page{Title: "Downloads"} }
 	tt := motionTester(m, a, 1440, 900)
 	tt.Frame()

@@ -243,9 +243,7 @@ func nativeSelectionItems(items []catalog.Item, scope string, m *UIModel, a View
 	}
 	if len(stored) > 0 && a.DownloadRemove != nil {
 		add(nativeMenuItem{label: a.Tr("nativeDownloadRemoveSongs"), run: func() {
-			for _, id := range stored {
-				a.DownloadRemove(id)
-			}
+			a.DownloadRemove(stored...)
 			m.selection.clear()
 		}})
 	}

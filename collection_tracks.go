@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"ytmgo/internal/catalog"
+	"ytmgo/internal/downloads"
 )
 
 func isCollectionRoute(route string) bool {
@@ -36,4 +37,89 @@ func pagePlaybackItems(m *UIModel, chosen catalog.Item) []catalog.Item {
 		}
 	}
 	return byID
+}
+
+type collectionLocation struct{ route, params string }
+
+// Different sort orders can share a route. The search draft does not
+// affect a collection, and its displayed params can outlive the draft.
+func (a *desktop) currentCollectionLocation() collectionLocation {
+	location := a.currentPageLocation()
+	return collectionLocation{location.route, location.params}
+}
+
+// The full download read can finish after navigation. Keep its immutable
+// list with matching pages so a new browse or another sort starts fresh.
+func (a *desktop) rememberCollectionTracks(location collectionLocation, items []catalog.Item) {
+	ids := make([]string, len(items))
+	for i, it := range items {
+		ids[i] = it.ID
+	}
+	if a.currentCollectionLocation() == location && a.model.Page.HasMoreTracks() {
+		a.model.Page.CompleteTrackIDs = ids
+	}
+	for i := range a.history {
+		entry := &a.history[i]
+		if entry.route == location.route && entry.params == location.params && !entry.needsReload && entry.page.HasMoreTracks() {
+			entry.page.CompleteTrackIDs = ids
+		}
+	}
+}
+
+type collectionControls struct {
+	first           catalog.Item
+	inPage          bool
+	total           int
+	done            float32
+	active, missing bool
+}
+
+func (s *collectionControls) include(m *UIModel, id string) {
+	s.inPage = s.inPage || id == m.Current.ID
+	s.total++
+	switch m.downloadStates[id] {
+	case downloads.Complete:
+		s.done++
+	case downloads.Queued, downloads.Downloading:
+		s.active = true
+		s.done += m.downloadProgress[id]
+	default:
+		s.missing = true
+	}
+}
+
+// Use the same membership for Play, Pause and Download. A separate full
+// read may supply the unseen tail while its visible prefix still matches.
+func collectionHeaderState(m *UIModel) (s collectionControls) {
+	if !isCollectionRoute(m.Route) {
+		for _, item := range m.Page.Items {
+			if item.ID != "" {
+				if s.first.ID == "" {
+					s.first = item
+				}
+				s.inPage = s.inPage || item.ID == m.Current.ID
+			}
+		}
+		return s
+	}
+	ids := m.Page.CompleteTrackIDs
+	for item := range m.Page.CollectionTrackRows {
+		if s.first.ID == "" {
+			s.first = item
+		}
+		if len(ids) > 0 && (s.total >= len(ids) || item.ID != ids[s.total]) {
+			ids = nil
+		}
+		s.include(m, item.ID)
+	}
+	if m.Page.HasMoreTracks() {
+		if len(ids) == 0 {
+			s.missing = true
+		} else {
+			for _, id := range ids[s.total:] {
+				s.include(m, id)
+			}
+		}
+	}
+	return s
 }

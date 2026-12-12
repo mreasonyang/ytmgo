@@ -17,14 +17,14 @@ func TestChoosingSongsWithTheMouse(t *testing.T) {
 	m.Page = catalog.Page{Title: "Long", Shelves: []catalog.Shelf{{Items: songs[:4]}, {Items: songs[4:]}}}
 	var queued []string
 	var downloaded [][]catalog.Item
-	var removed []string
+	var removed [][]string
 	played := ""
 	a.Play = func(it catalog.Item) { played = it.ID }
 	a.QueueAppend = func(it catalog.Item) { queued = append(queued, it.ID) }
 	a.Download = func(catalog.Item) { t.Fatal("several songs went one by one") }
 	a.DownloadMany = func(items []catalog.Item) { downloaded = append(downloaded, items) }
 	a.DownloadPause = func(string, bool) {}
-	a.DownloadRemove = func(id string) { removed = append(removed, id) }
+	a.DownloadRemove = func(ids ...string) { removed = append(removed, ids) }
 	m.downloadStates = map[string]downloads.State{songs[3].ID: downloads.Complete}
 	tt := ui.NewTester(func(c *ui.Context) { nativeView(c, m, a) }, 1440, 2000)
 	tt.Frame()
@@ -68,7 +68,8 @@ func TestChoosingSongsWithTheMouse(t *testing.T) {
 		t.Fatal("the choice stayed after its action")
 	}
 
-	// Again, to queue them and remove the one downloaded.
+	// Again, to queue them and remove both downloaded rows in a single action.
+	m.downloadStates[songs[4].ID] = downloads.Paused
 	for _, i := range []int{1, 3, 4} {
 		if err := tt.ClickWith(ui.Cmd, label(i)); err != nil {
 			t.Fatal(err)
@@ -80,8 +81,8 @@ func TestChoosingSongsWithTheMouse(t *testing.T) {
 	if err := chooseAppMenuItem(tt, a.Tr("nativeDownloadRemoveSongs")); err != nil {
 		t.Fatal(err)
 	}
-	if len(removed) != 1 || removed[0] != songs[3].ID {
-		t.Fatalf("removed %v, want only the downloaded one", removed)
+	if len(removed) != 1 || len(removed[0]) != 2 || removed[0][0] != songs[3].ID || removed[0][1] != songs[4].ID {
+		t.Fatalf("removed %v, want exactly the two stored rows in one batch", removed)
 	}
 	for _, i := range []int{1, 4} {
 		if err := tt.ClickWith(ui.Cmd, label(i)); err != nil {

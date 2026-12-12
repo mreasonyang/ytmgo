@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"ytmgo/internal/catalog"
@@ -57,6 +58,11 @@ func (location pageLocation) load(ctx context.Context, source pageSource) (catal
 // published. Network deadlines and this bound also stop empty loops.
 func continuePage(ctx context.Context, source pageSource, location pageLocation, previous catalog.Page) (catalog.Page, bool, error) {
 	page, err := source.Continue(ctx, previous.Continuation)
+	// Replaying a known loop from the beginning would repeat all the same
+	// requests. Keep the last good page and its handle available for Retry.
+	if errors.Is(err, catalog.ErrStalledContinuation) || err == nil && page.Continuation != "" && page.Continuation == previous.Continuation {
+		return catalog.Page{}, false, catalog.ErrStalledContinuation
+	}
 	if !errors.Is(err, catalog.ErrExpiredContinuation) && !errors.Is(err, catalog.ErrSessionChanged) && !errors.Is(err, catalog.ErrInvalidResponse) {
 		return page, false, err
 	}
@@ -93,6 +99,7 @@ func loadLibraryExtent(ctx context.Context, source pageSource, items int) (catal
 }
 
 func extendPage(ctx context.Context, source pageSource, page catalog.Page, limit int, enough func(catalog.Page) bool) (catalog.Page, error) {
+	seen := make(map[string]bool)
 	for fetched := 1; page.Continuation != "" && !enough(page); fetched++ {
 		if fetched >= limit {
 			return catalog.Page{}, catalog.ErrInvalidResponse
@@ -100,13 +107,38 @@ func extendPage(ctx context.Context, source pageSource, page catalog.Page, limit
 		if err := ctx.Err(); err != nil {
 			return catalog.Page{}, err
 		}
+		seen[page.Continuation] = true
 		next, err := source.Continue(ctx, page.Continuation)
 		if err != nil {
 			return catalog.Page{}, err
 		}
-		page.Items = append(page.Items, next.Items...)
-		page.Shelves = append(page.Shelves, next.Shelves...)
-		page.Continuation = next.Continuation
+		if seen[next.Continuation] {
+			return catalog.Page{}, catalog.ErrStalledContinuation
+		}
+		appendPage(&page, next)
 	}
 	return page, nil
+}
+
+// Browsing and recovery must agree about both the order of tracks and
+// which stream the new handle continues. Inline recommendations may have
+// arrived before the remainder of the track list.
+func appendPage(page *catalog.Page, next catalog.Page) {
+	page.Items = append(page.Items, next.Items...)
+	page.Continuation, page.ContinuationSection = next.Continuation, next.ContinuationSection
+	if !page.HasMoreTracks() {
+		page.CompleteTrackIDs = nil
+	}
+	if len(next.Shelves) > 0 && next.Shelves[0].PlaylistSection == catalog.PlaylistSectionTracks {
+		end := len(page.Shelves)
+		for end > 0 && page.Shelves[end-1].PlaylistSection == catalog.PlaylistSectionExtras {
+			end--
+		}
+		if end < len(page.Shelves) {
+			page.Shelves = slices.Concat(page.Shelves[:end], next.Shelves, page.Shelves[end:])
+			page.Items = itemsInShelfOrder(page)
+			return
+		}
+	}
+	page.Shelves = append(page.Shelves, next.Shelves...)
 }

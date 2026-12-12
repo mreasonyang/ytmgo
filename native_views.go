@@ -19,6 +19,9 @@ import (
 type UIModel struct {
 	Downloads                                                   []downloads.Entry
 	downloadStates                                              map[string]downloads.State
+	downloadProgress                                            map[string]float32
+	downloadBytes                                               int64
+	downloadsActive                                             bool
 	DownloadNotice                                              string
 	DownloadWaiting                                             bool
 	barMenu, sheetMenu, accountMenu                             bool            // which app menu shows
@@ -27,7 +30,6 @@ type UIModel struct {
 	confirm                                                     *nativeConfirmation // a question asked before an action that can't be undone
 	About                                                       bool                // About ytmGO shows
 	showLibrary                                                 bool                // View › Library asked to show the library (nativeShowLibrary)
-	collectionDownloads                                         map[string]string   // route → its download notice while preparing or failed
 	Page                                                        catalog.Page
 	Current                                                     catalog.Item
 	LibraryItems                                                []catalog.Item
@@ -136,8 +138,9 @@ func nativeRestoreActions(c *ui.Context, m *UIModel, a ViewActions, p nativePale
 type ViewActions struct {
 	Download                                            func(catalog.Item)
 	DownloadCollection                                  func()
+	collectionDownloadNotice                            string
 	DownloadPause                                       func(string, bool)
-	DownloadRemove                                      func(string)
+	DownloadRemove                                      func(...string)
 	DownloadRemoveAll                                   func() // asks first
 	DownloadMany                                        func([]catalog.Item)
 	QueueRemove                                         func(ids []string) // takes them out of the queue, keeping the playing one
@@ -1677,6 +1680,11 @@ func nativeLoadNearEnd(c *ui.Context, scroller ui.Element, m *UIModel, a ViewAct
 	scroll := nativeArtworkScrollState(scroller)
 	view := scroller.Bounds()
 	if state.seen != token || view.H == 0 {
+		if nativeContinuationFailed(m) {
+			// A remounted scroller must not automatically retry a stalled
+			// stream before the reader scrolls away and returns.
+			state.requested = token
+		}
 		state.seen = token
 		c.Invalidate()
 		return
@@ -1829,10 +1837,10 @@ func nativePageContent(c *ui.Context, m *UIModel, a ViewActions, p nativePalette
 	for i := 0; i < len(shelves); i++ {
 		shelf := shelves[i]
 		if shelf.Title == "" {
-			// Continuations append untitled shelves to the same track list:
-			// a run of them is one table, numbered on, under one header.
+			// Continue numbering within a track list, never across the
+			// boundary between a playlist and its recommendations.
 			parts := [][]catalog.Item{shelf.Items}
-			for i+1 < len(shelves) && shelves[i+1].Title == "" {
+			for i+1 < len(shelves) && shelves[i+1].Title == "" && shelves[i+1].PlaylistSection == shelf.PlaylistSection {
 				i++
 				parts = append(parts, shelves[i].Items)
 			}
@@ -1970,14 +1978,14 @@ func nativeCollectionHeader(c *ui.Context, m *UIModel, a ViewActions, p nativePa
 			})
 		})
 	}
-	items := playableItems(m.Page.Items)
-	if len(items) == 0 || downloads {
+	if downloads {
 		return
 	}
-	inPage := false
-	for _, item := range items {
-		inPage = inPage || item.ID == m.Current.ID
+	tracks := collectionHeaderState(m)
+	if tracks.first.ID == "" {
+		return
 	}
+	inPage := tracks.inPage
 	buttonSize, buttonTop := float32(tokenProductPlayButton), float32(24)
 	if short {
 		buttonSize, buttonTop = tokenProductTargetTouch, 12
@@ -1995,10 +2003,10 @@ func nativeCollectionHeader(c *ui.Context, m *UIModel, a ViewActions, p nativePa
 			if inPage {
 				a.Toggle()
 			} else {
-				a.Play(items[0])
+				a.Play(tracks.first)
 			}
 		}
-		nativeCollectionDownload(c, m, a, p, items)
+		nativeCollectionDownload(c, m, a, p, tracks)
 	})
 }
 

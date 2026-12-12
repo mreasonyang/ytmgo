@@ -2,8 +2,9 @@ package main
 
 import (
 	"context"
-
+	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,15 +31,21 @@ func (a *desktop) selectDownloads(scope string, forget bool) {
 	if a.downloads == nil || scope == "" {
 		return
 	}
-	if scope != a.downloads.Scope() && a.cancelCollections != nil {
-		a.cancelCollections()
-		a.collectionCtx, a.cancelCollections, a.pendingCollections = nil, nil, 0
-		a.model.DownloadNotice, a.model.collectionDownloads = "", nil
+	previous := a.downloads.Scope()
+	err := a.downloads.Switch(scope, forget)
+	if previous != a.downloads.Scope() {
+		a.resetCollectionDownloads()
+		a.model.DownloadNotice = ""
 	}
-	if err := a.downloads.Switch(scope, forget); err != nil {
+	if err != nil {
 		a.model.DownloadNotice = "nativeDownloadStorageError"
 	}
 	a.refreshDownloads()
+}
+
+func (a *desktop) resetCollectionDownloads() {
+	a.pendingCollections = 0
+	a.collectionDownloads = nil
 }
 
 func (a *desktop) downloadsOnline(loggedIn bool, scope string) {
@@ -74,18 +81,40 @@ func (a *desktop) watchDownloads() {
 	}
 }
 
-func (a *desktop) refreshDownloads() {
-	if a.downloads != nil {
-		a.model.Downloads = a.downloads.Snapshot()
-		a.model.DownloadWaiting = false
-		canTransfer := a.downloads.CanTransfer()
-		a.model.downloadStates = make(map[string]downloads.State, len(a.model.Downloads))
-		for _, j := range a.model.Downloads {
-			a.model.downloadStates[j.Item.ID] = j.State
+// Derive the library summary and collection progress once per snapshot.
+// Painting a frame should only visit the collection or visible download rows.
+func (m *UIModel) setDownloads(entries []downloads.Entry, canTransfer bool) {
+	m.Downloads = entries
+	m.downloadBytes, m.downloadsActive, m.DownloadWaiting = 0, false, false
+	m.downloadStates = make(map[string]downloads.State, len(entries))
+	m.downloadProgress = nil
+	for i := range entries {
+		j := &entries[i]
+		m.downloadStates[j.Item.ID] = j.State
+		m.downloadBytes += j.StoredBytes()
+		if j.State == downloads.Queued || j.State == downloads.Downloading {
+			m.downloadsActive = true
 			if j.State == downloads.Queued && !canTransfer {
-				a.model.DownloadWaiting = true
+				m.DownloadWaiting = true
+			}
+			if j.Bytes > 0 && j.Total > 0 {
+				if m.downloadProgress == nil {
+					m.downloadProgress = make(map[string]float32)
+				}
+				m.downloadProgress[j.Item.ID] = float32(j.Bytes) / float32(j.Total)
 			}
 		}
+	}
+}
+
+func (a *desktop) refreshDownloads() {
+	if a.downloads != nil {
+		entries, revision := a.downloads.SnapshotWithRevision()
+		if q := a.model.confirm; q != nil && q.forDownloads && revision != a.downloadRevision {
+			a.model.confirm = nil
+		}
+		a.downloadRevision = revision
+		a.model.setDownloads(entries, a.downloads.CanTransfer())
 	}
 	if a.model.Route != "downloads" {
 		return
@@ -109,44 +138,31 @@ func (a *desktop) enqueueDownloads(items []catalog.Item) {
 		list = append(list, it)
 	}
 	a.model.DownloadNotice = ""
-	err := a.downloads.Enqueue(a.downloads.Scope(), list, a.model.AudioQuality)
-	if err == nil {
-		err = a.resumeDownloads(list)
-	}
-	if err != nil {
+	if err := a.downloads.Enqueue(a.downloads.Scope(), list, a.model.AudioQuality); err != nil {
 		a.model.DownloadNotice = "nativeDownloadStorageError"
 	}
 	a.refreshDownloads()
 }
 
-// resumeDownloads restarts the paused and failed among items: asking to
-// download them again means now.
-func (a *desktop) resumeDownloads(items []catalog.Item) error {
-	for _, it := range items {
-		if state := a.model.downloadStates[it.ID]; state == downloads.Paused || state == downloads.Failed {
-			if err := a.downloads.SetPaused(it.ID, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 func (a *desktop) downloadItem(it catalog.Item) { a.enqueueDownloads([]catalog.Item{it}) }
 
 func (a *desktop) downloadPage() {
-	if a.collectionCtx == nil {
-		a.collectionCtx, a.cancelCollections = context.WithCancel(a.ctx)
+	location := a.currentCollectionLocation()
+	if a.downloads == nil || a.collectionDownloads[location] == "nativeDownloadPreparing" {
+		return
 	}
-	ctx := a.collectionCtx
+	ctx, scope := a.downloads.CollectionContext()
+	if scope == "" || ctx.Err() != nil {
+		a.model.DownloadNotice = "nativeDownloadStorageError"
+		return
+	}
 	a.pendingCollections++
-	location, scope, q := a.currentPageLocation(), a.downloads.Scope(), a.model.AudioQuality
-	route := a.model.Route
+	q := a.model.AudioQuality
 	a.model.DownloadNotice = "nativeDownloadPreparing"
-	if a.model.collectionDownloads == nil {
-		a.model.collectionDownloads = map[string]string{}
+	if a.collectionDownloads == nil {
+		a.collectionDownloads = map[collectionLocation]string{}
 	}
-	a.model.collectionDownloads[route] = "nativeDownloadPreparing"
+	a.collectionDownloads[location] = "nativeDownloadPreparing"
 	go func() {
 		items, err := a.catalog.CollectionTracks(ctx, strings.TrimPrefix(location.route, "browse:"), location.params)
 		if ctx.Err() != nil {
@@ -156,7 +172,7 @@ func (a *desktop) downloadPage() {
 			items[i].Artwork = artworkRequest(items[i].Artwork)
 		}
 		if err == nil {
-			err = a.downloads.Enqueue(scope, items, q)
+			err = a.downloads.EnqueueContext(ctx, scope, items, q)
 		}
 		a.post(func() {
 			if ctx.Err() != nil || a.downloads.Scope() != scope {
@@ -166,15 +182,14 @@ func (a *desktop) downloadPage() {
 			if a.pendingCollections == 0 && a.model.DownloadNotice == "nativeDownloadPreparing" {
 				a.model.DownloadNotice = ""
 			}
-			delete(a.model.collectionDownloads, route)
+			delete(a.collectionDownloads, location)
 			if err == nil {
-				a.refreshDownloads()
-				if err = a.resumeDownloads(items); err != nil {
-					a.model.DownloadNotice = "nativeDownloadStorageError"
-				}
+				a.rememberCollectionTracks(location, items)
+			} else if errors.Is(err, downloads.ErrStorage) {
+				a.model.DownloadNotice = "nativeDownloadStorageError"
 			} else {
 				a.model.DownloadNotice = "nativeDownloadCollectionError"
-				a.model.collectionDownloads[route] = "nativeDownloadCollectionError"
+				a.collectionDownloads[location] = "nativeDownloadCollectionError"
 			}
 			a.refreshDownloads()
 		})
@@ -188,12 +203,33 @@ func (a *desktop) pauseDownload(id string, pause bool) {
 	}
 	a.refreshDownloads()
 }
-func (a *desktop) removeDownload(id string) {
-	a.model.DownloadNotice = ""
-	if a.downloads.Has(id) && a.model.Current.ID == id {
+
+func (a *desktop) removeDownloads(revision downloads.Revision, ids []string) {
+	playing := slices.Contains(ids, a.model.Current.ID) && a.downloads.Has(a.model.Current.ID)
+	if err := a.downloads.RemoveSelected(revision, ids); err == nil {
+		a.model.DownloadNotice = ""
+		a.releaseRemovedDownloads(playing, slices.Contains(ids, a.preparedID))
+	} else if !errors.Is(err, downloads.ErrLibraryChanged) {
+		a.model.DownloadNotice = "nativeDownloadStorageError"
+	}
+	a.refreshDownloads()
+}
+
+func (a *desktop) releaseRemovedDownloads(playing, prepared bool) {
+	if a.player == nil {
+		return
+	}
+	// Stop drops the prepared decoder even when the next track is retained.
+	if playing || prepared {
+		a.cancelPreparation()
+	}
+	if playing {
+		a.powerGeneration++
+		a.powerPlaybackSuspended = false
 		a.cancelResume()
 		if a.playCancel != nil {
 			a.playCancel()
+			a.playCancel = nil
 		}
 		a.cancelSeek()
 		a.playGeneration++
@@ -202,17 +238,6 @@ func (a *desktop) removeDownload(id string) {
 		a.restoredTrack = true
 		a.publishPausedTrack()
 	}
-	if a.preparedID == id {
-		if a.prepareCancel != nil {
-			a.prepareCancel()
-		}
-		a.preparedID = ""
-		a.player.ClearPrepared()
-	}
-	if err := a.downloads.Remove(id); err != nil {
-		a.model.DownloadNotice = "nativeDownloadStorageError"
-	}
-	a.refreshDownloads()
 }
 
 // confirmRemoveAllDownloads asks, naming what goes and the space it frees,
@@ -221,31 +246,36 @@ func (a *desktop) confirmRemoveAllDownloads() {
 	if a.downloads == nil || len(a.model.Downloads) == 0 || a.model.confirm != nil {
 		return
 	}
-	var total int64
-	for _, j := range a.model.Downloads {
-		total += j.StoredBytes()
-	}
+	revision := a.downloadRevision
 	a.model.confirm = &nativeConfirmation{
-		title:  a.tr("nativeDownloadRemoveAllTitle"),
-		body:   a.trArgs("nativeDownloadRemoveAllConfirm", map[string]any{"size": downloadSize(total)}),
-		action: a.tr("nativeDownloadRemoveAllButton"),
-		run:    a.removeAllDownloads,
+		title:        a.tr("nativeDownloadRemoveAllTitle"),
+		body:         a.trArgs("nativeDownloadRemoveAllConfirm", map[string]any{"size": downloadSize(a.model.downloadBytes)}),
+		action:       a.tr("nativeDownloadRemoveAllButton"),
+		forDownloads: true,
+		run: func() {
+			if a.downloadRevision == revision {
+				a.removeAllDownloads()
+			}
+		},
 	}
 	a.invalidate()
 }
 
-// removeAllDownloads removes each one as its own remove button would, so
-// a downloaded song playing stops and a prepared one is let go.
+// A stale confirmation must leave both the library and pending lookups alone.
 func (a *desktop) removeAllDownloads() {
 	if a.downloads == nil {
 		return
 	}
-	for _, j := range a.downloads.Snapshot() {
-		a.removeDownload(j.Item.ID)
-		if a.model.DownloadNotice != "" {
-			return
-		}
+	playing := a.downloads.Has(a.model.Current.ID)
+	_, prepared := a.model.downloadStates[a.preparedID]
+	if err := a.downloads.RemoveAll(a.downloadRevision); err == nil {
+		a.resetCollectionDownloads()
+		a.model.DownloadNotice = ""
+		a.releaseRemovedDownloads(playing, prepared)
+	} else if !errors.Is(err, downloads.ErrLibraryChanged) {
+		a.model.DownloadNotice = "nativeDownloadStorageError"
 	}
+	a.refreshDownloads()
 }
 
 func (a *desktop) trackLyrics(ctx context.Context, id string) (catalog.LyricsResult, error) {

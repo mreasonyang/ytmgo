@@ -11,6 +11,7 @@ import "github.com/egoist/mygo/ui"
 type nativeConfirmation struct {
 	title, body, action string
 	run, cancel         func()
+	forDownloads        bool // invalidated when library membership changes
 }
 
 // nativeConfirm shows m.confirm while it is set.

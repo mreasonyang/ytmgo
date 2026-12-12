@@ -882,9 +882,7 @@ func (a *desktop) finishPageContinuation(generation uint64, page catalog.Page, r
 		a.resetPageArtworkView()
 		a.model.Page = page
 	} else {
-		a.model.Page.Items = append(a.model.Page.Items, page.Items...)
-		a.model.Page.Shelves = append(a.model.Page.Shelves, page.Shelves...)
-		a.model.Page.Continuation = page.Continuation
+		appendPage(&a.model.Page, page)
 	}
 	a.reconcileLikedMusic()
 	if a.model.Route == "library" && a.model.SignedIn {

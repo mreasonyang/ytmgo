@@ -3,10 +3,8 @@ package main
 import (
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/egoist/mygo/ui"
-	"ytmgo/internal/catalog"
 	"ytmgo/internal/downloads"
 )
 
@@ -86,45 +84,23 @@ func nativeDownloadsCover(c *ui.Context, size, radius float32) ui.Element {
 // nativeDownloadsSummary is the entry's subtitle: what is under way, else
 // the space the downloads take.
 func nativeDownloadsSummary(m *UIModel, a ViewActions) string {
-	var total int64
-	for _, j := range m.Downloads {
-		if j.State == downloads.Queued || j.State == downloads.Downloading {
-			return a.Tr("nativeDownloading")
-		}
-		total += j.StoredBytes()
+	if m.downloadsActive {
+		return a.Tr("nativeDownloading")
 	}
-	return downloadSize(total)
+	return downloadSize(m.downloadBytes)
 }
 
 // nativeCollectionDownload is the collection's download toggle, beside its
 // play button: an arrow while some of its songs aren't downloaded, a ring
 // filling as they download, then the filled glyph. Under way or done, it
 // leads to Downloads.
-func nativeCollectionDownload(c *ui.Context, m *UIModel, a ViewActions, p nativePalette, items []catalog.Item) {
-	if a.DownloadCollection == nil || !(strings.HasPrefix(m.Route, "browse:MPRE") || strings.HasPrefix(m.Route, "browse:VL")) || len(items) == 0 {
+func nativeCollectionDownload(c *ui.Context, m *UIModel, a ViewActions, p nativePalette, tracks collectionControls) {
+	if a.DownloadCollection == nil || tracks.total == 0 {
 		return
 	}
-	note := m.collectionDownloads[m.Route]
-	entries := make(map[string]downloads.Entry, len(m.Downloads))
-	for _, j := range m.Downloads {
-		entries[j.Item.ID] = j
-	}
-	missing, active, done := false, note == "nativeDownloadPreparing", float32(0)
-	for _, it := range items {
-		switch m.downloadStates[it.ID] {
-		case downloads.Complete:
-			done++
-		case downloads.Queued, downloads.Downloading:
-			active = true
-			if j := entries[it.ID]; j.Total > 0 {
-				done += float32(j.Bytes) / float32(j.Total)
-			}
-		default: // not asked for, paused or failed: the arrow (re)starts them
-			missing = true
-		}
-	}
 	icon, key := "download-circle", "nativeDownloadCollection"
-	ring := note == "nativeDownloadPreparing" || (active && !missing)
+	note, missing := a.collectionDownloadNotice, tracks.missing
+	ring := note == "nativeDownloadPreparing" || (tracks.active && !missing)
 	switch {
 	case ring:
 		icon, key = "download-arrow", "nativeDownloading"
@@ -143,7 +119,7 @@ func nativeCollectionDownload(c *ui.Context, m *UIModel, a ViewActions, p native
 	}
 	nativePress(b)
 	if ring {
-		fraction := max(0, min(1, done/float32(len(items))))
+		fraction := max(0, min(1, tracks.done/float32(tracks.total)))
 		track, fill := p.track, p.text
 		b.Draw(func(painter *ui.Painter, r ui.Rect) {
 			cx, cy, radius := r.X+r.W/2, r.Y+r.H/2, float32(glyph)*9/24
@@ -195,22 +171,48 @@ func nativeDownloads(c *ui.Context, m *UIModel, a ViewActions, p nativePalette, 
 		ui.Text(c, a.Tr("nativeDownloadsEmpty")).TextColor(p.secondary)
 		return
 	}
-	var total int64
-	for _, j := range m.Downloads {
-		total += j.StoredBytes()
-	}
 	// Removing everything is a neutral action (§10), and asks first.
 	ui.Row(c).Gap(16).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, a.Tr("nativeDownloadStorage")+" · "+downloadSize(total)).Grow(1).MinWidth(0).FontSize(tokenSizeMeta).TextColor(p.secondary)
+		ui.Text(c, a.Tr("nativeDownloadStorage")+" · "+downloadSize(m.downloadBytes)).Grow(1).MinWidth(0).FontSize(tokenSizeMeta).TextColor(p.secondary)
 		if a.DownloadRemoveAll != nil && nativePill(c, a.Tr("nativeDownloadRemoveAll"), p, false).Shrink(0).Clicked() {
 			a.DownloadRemoveAll()
 		}
 	})
-	ui.Column(c).Children(func() {
-		for _, j := range m.Downloads {
+	// Keep the collection header, notices and songs in one scroll container.
+	// Blank extents preserve its full height (including on history restore).
+	list := ui.Column(c.Key("download-rows"))
+	entries := m.Downloads
+	first, end := downloadRowRange(c, list, a, len(entries))
+	list.Children(func() {
+		if first > 0 {
+			ui.Box(c).Height(float32(first) * tokenProductRow).Shrink(0)
+		}
+		for _, j := range entries[first:end] {
 			nativeDownloadRow(c.Key(j.Item.ID), j, m, a, p, compact)
 		}
+		if end < len(entries) {
+			ui.Box(c).Height(float32(len(entries)-end) * tokenProductRow).Shrink(0)
+		}
 	})
+}
+
+// Bounds describe the preceding frame. Apply the latest scroll delta before
+// picking rows so a scrollbar jump does not show a blank page for one frame.
+func downloadRowRange(c *ui.Context, list ui.Element, a ViewActions, count int) (int, int) {
+	bounds, view := list.Bounds(), a.artViewport
+	offset, height := view.Y-bounds.Y+a.artworkDY, view.H
+	if bounds.H == 0 || height <= 0 {
+		_, height = c.Size()
+		offset = 0
+		if a.viewportScroll != nil {
+			offset = a.viewportScroll.Y
+		}
+	}
+	// Cover one extra viewport in either direction for fast wheel gestures,
+	// layout changes in the header and keyboard focus near either edge.
+	rows := max(1, int(math.Ceil(float64(height)/tokenProductRow)))
+	top := min(max(0, int(offset/tokenProductRow)), max(0, count-rows))
+	return max(0, top-rows), min(count, top+2*rows+1)
 }
 
 // nativeDownloadRow is a track row (§11): it plays on click, washes on

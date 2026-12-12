@@ -61,8 +61,8 @@ type desktop struct {
 	catalog                         *catalog.Client
 	player                          *player.Player
 	downloads                       *downloads.Manager
-	collectionCtx                   context.Context
-	cancelCollections               context.CancelFunc
+	downloadRevision                downloads.Revision
+	collectionDownloads             map[collectionLocation]string
 	pendingCollections              int
 	appIconOnce                     sync.Once
 	appIconImage                    ui.ImageSource
@@ -367,8 +367,11 @@ func (a *desktop) actions(frame *artworkFrame) ViewActions {
 	if a.downloads != nil {
 		actions.Download = a.downloadItem
 		actions.DownloadCollection = a.downloadPage
+		actions.collectionDownloadNotice = a.collectionDownloads[a.currentCollectionLocation()]
 		actions.DownloadPause = a.pauseDownload
-		actions.DownloadRemove = a.removeDownload
+		// A menu may outlive the library it was opened on.
+		revision := a.downloadRevision
+		actions.DownloadRemove = func(ids ...string) { a.removeDownloads(revision, ids) }
 		actions.DownloadRemoveAll = a.confirmRemoveAllDownloads
 		actions.DownloadMany = a.enqueueDownloads
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -9,6 +10,112 @@ import (
 	"ytmgo/internal/catalog"
 	"ytmgo/internal/downloads"
 )
+
+func downloadListFixture(count int) (*UIModel, ViewActions) {
+	m, a := nativeViewFixture()
+	m.Route, m.Page, m.Playing = "downloads", catalog.Page{Title: "Downloads"}, false
+	entries := make([]downloads.Entry, count)
+	for i := range entries {
+		it := catalog.Item{ID: fmt.Sprintf("a%010d", i), Title: fmt.Sprintf("Library track %04d", i), Artist: "Example artist", Kind: "song"}
+		entries[i] = downloads.Entry{Item: it, State: downloads.Queued}
+	}
+	m.setDownloads(entries, true)
+	a.DownloadPause = func(string, bool) {}
+	a.DownloadRemove = func(...string) {}
+	a.DownloadRemoveAll = func() {}
+	return m, a
+}
+
+func TestDownloadSummaryFollowsOnlyCurrentSnapshot(t *testing.T) {
+	m, a := nativeViewFixture()
+	queued := downloads.Entry{Item: m.Queue[0], State: downloads.Queued, Bytes: 512, Total: 1024}
+	done := downloads.Entry{Item: m.Queue[1], State: downloads.Complete, Bytes: 1 << 20, Total: 1 << 20}
+	m.setDownloads([]downloads.Entry{queued, done}, false)
+	if !m.DownloadWaiting || m.downloadProgress[queued.Item.ID] != 0.5 || m.downloadBytes != queued.StoredBytes()+done.StoredBytes() ||
+		nativeDownloadsSummary(m, a) != a.Tr("nativeDownloading") {
+		t.Fatal("storage or progress missing for the paused connection")
+	}
+	m.setDownloads([]downloads.Entry{done}, true)
+	if m.DownloadWaiting || len(m.downloadProgress) != 0 || nativeDownloadsSummary(m, a) != downloadSize(done.StoredBytes()) {
+		t.Fatal("completed library retained the previous transfer")
+	}
+	m.setDownloads(nil, true)
+	if m.downloadBytes != 0 || len(m.downloadStates) != 0 {
+		t.Fatal("cleared library retained summary data")
+	}
+}
+
+func TestDownloadRowsFollowViewportAndKeepScrollExtent(t *testing.T) {
+	for _, width := range []int{380, 1440} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			m, a := downloadListFixture(1000)
+			var paused, removed string
+			a.DownloadPause = func(id string, pause bool) {
+				if pause {
+					paused = id
+				}
+			}
+			a.DownloadRemove = func(ids ...string) { removed = ids[0] }
+			tt := ui.NewTester(func(c *ui.Context) { nativeView(c, m, a) }, width, 900)
+			tt.Frame()
+			view := rect(t, tt, a.Tr("shellContent"))
+			extent := m.pageScroll.MaxY
+			if extent < 980*tokenProductRow {
+				t.Fatalf("list lost its scroll extent: %g", extent)
+			}
+			check := func(index int) {
+				t.Helper()
+				count := 0
+				for _, label := range tt.Texts() {
+					if strings.HasPrefix(label, "Library track ") && !strings.Contains(label, "Example artist") {
+						count++
+					}
+				}
+				if count == 0 || count > 60 {
+					t.Fatalf("built %d row titles for a 900 DIP window", count)
+				}
+				row := nativeAssertVisible(t, tt, nativeItemLabel(m.Downloads[index].Item), width, 900)
+				if row.Y < view.Y-1 || row.Y+row.H > view.Y+view.H+1 || m.pageScroll.MaxY != extent {
+					t.Fatalf("row %d misplaced: %+v, viewport %+v, extent %g, want %g", index, row, view, m.pageScroll.MaxY, extent)
+				}
+			}
+			check(0)
+			x, y := view.X+view.W/2, view.Y+view.H/2
+			tt.Scroll(x, y, 0, 500*tokenProductRow)
+			check(500)
+			if err := tt.Click(a.Tr("nativeDownloadPause") + " · " + m.Downloads[500].Item.Title); err != nil || paused != m.Downloads[500].Item.ID {
+				t.Fatalf("middle row action went to %q: %v", paused, err)
+			}
+			tt.Scroll(x, y, 0, extent)
+			check(999)
+			if err := tt.Click(a.Tr("nativeDownloadRemove") + " · " + m.Downloads[999].Item.Title); err != nil || removed != m.Downloads[999].Item.ID {
+				t.Fatalf("last row action went to %q: %v", removed, err)
+			}
+			m.setDownloads(m.Downloads[:4], true)
+			tt.Frame()
+			tt.Frame()
+			if m.pageScroll.Y > 1 {
+				t.Fatalf("the shorter list retained the old offset %g", m.pageScroll.Y)
+			}
+			nativeAssertVisible(t, tt, nativeItemLabel(m.Downloads[0].Item), width, 900)
+		})
+	}
+}
+
+func BenchmarkDownloadListFrame(b *testing.B) {
+	for _, n := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			m, a := downloadListFixture(n)
+			tt := ui.NewTester(func(c *ui.Context) { nativeView(c, m, a) }, 1440, 900)
+			tt.Frame()
+			tt.Frame()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				tt.Frame()
+			}
+		})
+	}
+}
 
 func TestNativeDownloadManagement(t *testing.T) {
 	for _, width := range []int{380, 1440} {
@@ -20,11 +127,11 @@ func TestNativeDownloadManagement(t *testing.T) {
 			m.Route = "library"
 			items := m.Queue[:4]
 			states := []downloads.State{downloads.Queued, downloads.Paused, downloads.Failed, downloads.Complete}
-			m.downloadStates = map[string]downloads.State{}
+			var entries []downloads.Entry
 			for i, state := range states {
-				m.Downloads = append(m.Downloads, downloads.Entry{Item: items[i], State: state, Quality: audioquality.Standard, Bytes: 512, Total: 1024})
-				m.downloadStates[items[i].ID] = state
+				entries = append(entries, downloads.Entry{Item: items[i], State: state, Quality: audioquality.Standard, Bytes: 512, Total: 1024})
 			}
+			m.setDownloads(entries, true)
 			var added, paused, resumed, removed, played string
 			a.Download = func(item catalog.Item) { added = item.ID }
 			a.DownloadPause = func(id string, pause bool) {
@@ -34,7 +141,7 @@ func TestNativeDownloadManagement(t *testing.T) {
 					resumed = id
 				}
 			}
-			a.DownloadRemove = func(id string) { removed = id }
+			a.DownloadRemove = func(ids ...string) { removed = ids[0] }
 			a.Play = func(item catalog.Item) { played = item.ID }
 			collections := 0
 			a.DownloadCollection = func() { collections++ }
@@ -137,7 +244,7 @@ func TestPlayerBarLeavesDownloadToItsMenu(t *testing.T) {
 	m, a := nativeViewFixture()
 	var added string
 	a.Download = func(item catalog.Item) { added = item.ID }
-	a.DownloadPause, a.DownloadRemove = func(string, bool) {}, func(string) {}
+	a.DownloadPause, a.DownloadRemove = func(string, bool) {}, func(...string) {}
 	tt := ui.NewTester(func(c *ui.Context) { nativeView(c, m, a) }, 1440, 900)
 	tt.Frame()
 	for _, key := range []string{"nativeDownloadTrack", "nativeDownloading", "nativeDownloaded"} {
@@ -179,9 +286,9 @@ func TestDownloadsPageOffersRemoveAll(t *testing.T) {
 	m, a := nativeViewFixture()
 	m.Route = "downloads"
 	m.Page = catalog.Page{Title: "Downloads"}
-	m.Downloads = []downloads.Entry{{Item: m.Queue[1], State: downloads.Complete, Quality: audioquality.Best, Bytes: 4 << 20, Total: 4 << 20}}
+	m.setDownloads([]downloads.Entry{{Item: m.Queue[1], State: downloads.Complete, Quality: audioquality.Best, Bytes: 4 << 20, Total: 4 << 20}}, true)
 	asked := 0
-	a.Download, a.DownloadPause, a.DownloadRemove = func(catalog.Item) {}, func(string, bool) {}, func(string) {}
+	a.Download, a.DownloadPause, a.DownloadRemove = func(catalog.Item) {}, func(string, bool) {}, func(...string) {}
 	a.DownloadRemoveAll = func() { asked++ }
 	tt := ui.NewTester(func(c *ui.Context) { nativeView(c, m, a) }, 1440, 900)
 	tt.Frame()
@@ -191,7 +298,7 @@ func TestDownloadsPageOffersRemoveAll(t *testing.T) {
 	if asked != 1 {
 		t.Fatal("Remove all did not ask")
 	}
-	m.Downloads = nil
+	m.setDownloads(nil, true)
 	tt.Frame()
 	if tt.HasText(a.Tr("nativeDownloadRemoveAll")) {
 		t.Fatal("Remove all shows with nothing to remove")

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -67,10 +68,23 @@ type Remote struct {
 type Resolve func(context.Context, string, audioquality.Quality) (Remote, error)
 type Extras func(context.Context, catalog.Item) (catalog.LyricsResult, []byte)
 
+// Revision identifies the membership of one selected library. Progress and
+// pause/resume do not invalidate a confirmation, but a replacement job does.
+type Revision struct {
+	owner *Manager
+	id    uint64
+}
+
+var ErrLibraryChanged = errors.New("download_library_changed")
+
 type Manager struct {
 	mu                  sync.Mutex
+	revision            uint64
+	cleanup             sync.WaitGroup
 	ctx                 context.Context
 	cancel              context.CancelFunc
+	collections         context.Context
+	cancelCollections   context.CancelFunc
 	done, wake, changes chan struct{}
 	root, scope         string
 	online              bool
@@ -112,7 +126,7 @@ func New(parent context.Context, root string, secrets accountsession.Secrets, re
 		cancel()
 		return nil, ErrStorage
 	}
-	if err := m.load(scope); err != nil {
+	if err := m.load(scope, false); err != nil {
 		cancel()
 		return nil, err
 	}
@@ -144,7 +158,9 @@ func libraryDirectory(path string) error {
 	return nil
 }
 
-func (m *Manager) load(scope string) error {
+// load stages the entire candidate before changing either selection. There
+// must be no fallible steps between committing the marker and publishing it.
+func (m *Manager) load(scope string, selecting bool) error {
 	var records []record
 	dir := filepath.Join(m.root, scope)
 	if err := libraryDirectory(dir); err != nil {
@@ -192,6 +208,12 @@ func (m *Manager) load(scope string) error {
 		jobs = append(jobs, j)
 		ids[j.Item.ID] = j
 	}
+	if selecting {
+		if err := preference.WriteFile(filepath.Join(m.root, "selection"), []byte(scope)); err != nil {
+			return ErrStorage
+		}
+		m.retireLibrary()
+	}
 	// Removing a track commits its index first. Finish an interrupted cleanup
 	// only within asset directories allocated by this library.
 	if entries, readErr := os.ReadDir(dir); readErr == nil {
@@ -202,11 +224,15 @@ func (m *Manager) load(scope string) error {
 		}
 	}
 	m.scope, m.jobs, m.byID = scope, jobs, ids
+	m.revision++
 	for _, j := range jobs {
 		j.life, j.revoke = context.WithCancel(m.ctx)
 	}
 	m.coverOrder = uint64(len(jobs))
 	m.loadCovers()
+	if selecting {
+		signal(m.changes)
+	}
 	return nil
 }
 
@@ -216,8 +242,21 @@ func (m *Manager) Scope() string {
 	return m.scope
 }
 
+func (m *Manager) retireLibrary() {
+	m.stopCollections()
+	m.online = false
+	if m.abort != nil {
+		m.abort()
+	}
+	for _, j := range m.jobs {
+		j.revoke()
+	}
+	m.scope, m.jobs, m.byID = "", nil, nil
+	m.clearCovers()
+}
+
 // Switch publishes the new library before deleting explicitly abandoned account
-// data. The guest library can be selected again after signing out.
+// data. An ordinary failed switch keeps the previous library usable.
 func (m *Manager) Switch(scope string, forget bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -227,24 +266,17 @@ func (m *Manager) Switch(scope string, forget bool) error {
 	if scope == m.scope {
 		return nil
 	}
-	oldScope, oldJobs := m.scope, m.jobs
-	m.online = false
-	if m.abort != nil {
-		m.abort()
-	}
-	for _, j := range oldJobs {
-		j.revoke()
-	}
-	m.scope, m.jobs, m.byID = "", nil, nil
-	m.clearCovers()
-	signal(m.changes)
-	if err := preference.WriteFile(filepath.Join(m.root, "selection"), []byte(scope)); err != nil {
-		return ErrStorage
-	}
-	if err := m.load(scope); err != nil {
-		return err
-	}
+	oldScope := m.scope
+	err := m.load(scope, true)
 	if forget && oldScope != "" && oldScope != Guest {
+		// A sign-out/replacement explicitly revokes the old account, even if
+		// the destination is unavailable. Never serve it to the new listener.
+		if err != nil {
+			m.retireLibrary()
+			m.revision++
+			signal(m.changes)
+			_ = os.Remove(filepath.Join(m.root, "selection"))
+		}
 		oldDir := filepath.Join(m.root, oldScope)
 		if m.active != nil && filepath.Dir(m.activeDir) == oldDir {
 			m.active.removeAfter = oldDir
@@ -252,7 +284,7 @@ func (m *Manager) Switch(scope string, forget bool) error {
 			return ErrStorage
 		}
 	}
-	return nil
+	return err
 }
 
 func (m *Manager) CanTransfer() bool {
@@ -276,8 +308,12 @@ func (m *Manager) Online(on bool) {
 }
 
 func (m *Manager) save() error {
-	records := make([]record, len(m.jobs))
-	for i, j := range m.jobs {
+	return m.saveJobs(m.jobs)
+}
+
+func (m *Manager) saveJobs(jobs []*job) error {
+	records := make([]record, len(jobs))
+	for i, j := range jobs {
 		records[i] = j.record
 	}
 	b, err := json.Marshal(records)
@@ -288,15 +324,53 @@ func (m *Manager) save() error {
 }
 
 func (m *Manager) Enqueue(scope string, items []catalog.Item, q audioquality.Quality) error {
+	return m.EnqueueContext(m.ctx, scope, items, q)
+}
+
+// CollectionContext binds a full-page lookup to this selection. Only a
+// committed clear or a retired library invalidates lookups in progress.
+func (m *Manager) CollectionContext() (context.Context, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if scope == "" || scope != m.scope || m.ctx.Err() != nil {
+	if m.collections == nil {
+		m.collections, m.cancelCollections = context.WithCancel(m.ctx)
+	}
+	return m.collections, m.scope
+}
+
+func (m *Manager) stopCollections() {
+	if m.cancelCollections != nil {
+		m.cancelCollections()
+		m.collections, m.cancelCollections = nil, nil
+	}
+}
+
+// EnqueueContext commits additions and retries together. Check cancellation
+// under the same lock as RemoveAll so a canceled collection cannot reappear.
+func (m *Manager) EnqueueContext(ctx context.Context, scope string, items []catalog.Item, q audioquality.Quality) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if scope == "" || scope != m.scope || m.ctx.Err() != nil || ctx.Err() != nil {
 		return context.Canceled
 	}
+	type retry struct {
+		job     *job
+		state   State
+		failure string
+	}
+	var retries []retry
 	n := len(m.jobs)
+	order := m.coverOrder
 	for _, it := range items {
 		it = it.PlaybackMetadata()
-		if it.ID == "" || m.byID[it.ID] != nil {
+		if it.ID == "" {
+			continue
+		}
+		if j := m.byID[it.ID]; j != nil {
+			if j.State == Paused || j.State == Failed {
+				retries = append(retries, retry{j, j.State, j.Failure})
+				j.State, j.Failure = Queued, ""
+			}
 			continue
 		}
 		var id [16]byte
@@ -308,16 +382,23 @@ func (m *Manager) Enqueue(scope string, items []catalog.Item, q audioquality.Qua
 		m.jobs = append(m.jobs, j)
 		m.byID[it.ID] = j
 	}
-	if n == len(m.jobs) {
+	if n == len(m.jobs) && len(retries) == 0 {
 		return nil
 	}
 	if err := m.save(); err != nil {
+		for _, r := range retries {
+			r.job.State, r.job.Failure = r.state, r.failure
+		}
 		for _, j := range m.jobs[n:] {
 			j.revoke()
 			delete(m.byID, j.Item.ID)
 		}
-		m.jobs = m.jobs[:n]
+		clear(m.jobs[n:])
+		m.jobs, m.coverOrder = m.jobs[:n], order
 		return err
+	}
+	if n != len(m.jobs) {
+		m.revision++
 	}
 	signal(m.wake)
 	signal(m.changes)
@@ -349,52 +430,133 @@ func (m *Manager) SetPaused(id string, pause bool) error {
 	return nil
 }
 
+func (m *Manager) assetDir(j *job) string { return filepath.Join(m.root, m.scope, j.Asset) }
+
 func (m *Manager) Remove(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	j := m.byID[id]
-	if j == nil {
+	return m.removeSelected([]string{id}, false)
+}
+
+// RemoveSelected commits the selected rows in one write. A selection may
+// contain duplicate track IDs and never cancels unrelated collection reads.
+func (m *Manager) RemoveSelected(expected Revision, ids []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.current(expected) {
+		return ErrLibraryChanged
+	}
+	return m.removeSelected(ids, true)
+}
+
+func (m *Manager) current(expected Revision) bool {
+	return expected == (Revision{m, m.revision}) && m.scope != "" && m.ctx.Err() == nil
+}
+
+func (m *Manager) removeSelected(ids []string, async bool) error {
+	gone := make(map[*job]bool, len(ids))
+	for _, id := range ids {
+		if j := m.byID[id]; j != nil {
+			gone[j] = true
+		}
+	}
+	if len(gone) == 0 {
 		return nil
 	}
-	for i, entry := range m.jobs {
-		if entry != j {
-			continue
+	kept := make([]*job, 0, len(m.jobs)-len(gone))
+	removed := make([]*job, 0, len(gone))
+	for _, j := range m.jobs {
+		if gone[j] {
+			removed = append(removed, j)
+		} else {
+			kept = append(kept, j)
 		}
-		m.jobs = append(m.jobs[:i], m.jobs[i+1:]...)
-		if err := m.save(); err != nil {
-			m.jobs = append(m.jobs, nil)
-			copy(m.jobs[i+1:], m.jobs[i:])
-			m.jobs[i] = j
-			return err
-		}
-		break
 	}
-	delete(m.byID, id)
-	m.removeCover(j)
-	j.revoke()
-	if m.active == j && m.abort != nil {
-		j.removeAfter = m.assetDir(j)
-		m.abort()
-		signal(m.changes)
+	if err := m.saveJobs(kept); err != nil {
+		return err
+	}
+	m.jobs = kept
+	for _, j := range removed {
+		delete(m.byID, j.Item.ID)
+	}
+	m.removeCovers(gone)
+	return m.retireJobs(removed, async)
+}
+
+// RemoveAll publishes the empty index before revoking the current library's
+// pending collection lookups. Failed writes leave the old selection intact.
+func (m *Manager) RemoveAll(expected Revision) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.current(expected) {
+		return ErrLibraryChanged
+	}
+	if len(m.jobs) == 0 {
+		m.stopCollections()
 		return nil
 	}
+	if err := m.saveJobs(nil); err != nil {
+		return err
+	}
+	m.stopCollections()
+	removed := m.jobs
+	m.jobs, m.byID, m.coverOrder = nil, make(map[string]*job), 0
+	m.clearCovers()
+	return m.retireJobs(removed, true)
+}
+
+// Revoke sources before returning. The worker owns cleanup of its open file.
+// Other asset paths are unique even if the same track is re-enqueued.
+func (m *Manager) retireJobs(removed []*job, async bool) error {
+	dirs := make([]string, 0, len(removed))
+	for _, j := range removed {
+		j.revoke()
+		if m.active == j && m.abort != nil {
+			j.removeAfter = m.assetDir(j)
+			m.abort()
+		} else {
+			dirs = append(dirs, m.assetDir(j))
+		}
+	}
+	m.revision++
 	signal(m.changes)
-	if err := os.RemoveAll(m.assetDir(j)); err != nil {
-		return ErrStorage
+	if len(dirs) == 0 {
+		return nil
 	}
+	cleanup := func() error {
+		var err error
+		for _, dir := range dirs {
+			if os.RemoveAll(dir) != nil {
+				err = ErrStorage
+			}
+		}
+		return err
+	}
+	if !async {
+		return cleanup()
+	}
+	m.cleanup.Go(func() {
+		if cleanup() != nil {
+			// The next load also removes unreferenced assets after a crash.
+			log.Print("ytmgo: download cleanup incomplete, will retry on library load")
+		}
+	})
 	return nil
 }
 
-func (m *Manager) assetDir(j *job) string { return filepath.Join(m.root, m.scope, j.Asset) }
-
 func (m *Manager) Snapshot() []Entry {
+	out, _ := m.SnapshotWithRevision()
+	return out
+}
+
+func (m *Manager) SnapshotWithRevision() ([]Entry, Revision) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]Entry, len(m.jobs))
 	for i, j := range m.jobs {
 		out[i] = j.Entry
 	}
-	return out
+	return out, Revision{m, m.revision}
 }
 
 func (m *Manager) Has(id string) bool {
@@ -476,4 +638,11 @@ func (m *Manager) Cover(raw string) []byte {
 	return nil
 }
 
-func (m *Manager) Close() { m.cancel(); <-m.done }
+func (m *Manager) Close() {
+	// Serialize cancellation with the last possible cleanup.Go.
+	m.mu.Lock()
+	m.cancel()
+	m.mu.Unlock()
+	<-m.done
+	m.cleanup.Wait()
+}

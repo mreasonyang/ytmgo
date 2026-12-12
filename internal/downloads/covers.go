@@ -243,7 +243,7 @@ func (m *Manager) publishCovers(index *CoverIndex) {
 
 func (m *Manager) clearCovers() {
 	next := m.Covers().Revocation() + 1
-	m.coverJobs = nil
+	m.coverJobs = make(map[string][]*job)
 	m.publishCovers(&CoverIndex{remote: next, revocation: next})
 }
 
@@ -281,43 +281,61 @@ func (m *Manager) addCover(j *job) {
 	m.coverJobs[j.coverURL] = append(m.coverJobs[j.coverURL], j)
 	winner := m.Covers().source(j.coverURL).Asset
 	if winner == nil || winner.job.coverOrder < j.coverOrder {
-		m.selectCover(j.coverURL, j)
+		next := m.Covers().cloneForUpdate()
+		next.byURL[j.coverURL] = CoverSource{Asset: m.coverAsset(j), Generation: next.revocation}
+		m.publishCovers(next)
 	}
 }
 
 func (m *Manager) removeCover(j *job) {
-	candidates := m.coverJobs[j.coverURL]
-	i := slices.Index(candidates, j)
-	if i < 0 {
-		return
+	m.removeCovers(map[*job]bool{j: true})
+}
+
+// Recompute only affected URLs. Publish at most one new snapshot even if a
+// selection removes several tracks with different covers or a shared cover.
+func (m *Manager) removeCovers(gone map[*job]bool) {
+	keys := make(map[string]bool)
+	for j := range gone {
+		if len(m.coverJobs[j.coverURL]) != 0 {
+			keys[j.coverURL] = true
+		}
 	}
-	candidates = slices.Delete(candidates, i, i+1)
-	if len(candidates) == 0 {
-		delete(m.coverJobs, j.coverURL)
-	} else {
-		m.coverJobs[j.coverURL] = candidates
-	}
-	if winner := m.Covers().source(j.coverURL).Asset; winner != nil && winner.job == j {
+	old := m.Covers()
+	var next *CoverIndex
+	for key := range keys {
+		candidates := slices.DeleteFunc(m.coverJobs[key], func(j *job) bool { return gone[j] })
+		if len(candidates) == 0 {
+			delete(m.coverJobs, key)
+		} else {
+			m.coverJobs[key] = candidates
+		}
+		if winner := old.source(key).Asset; winner == nil || !gone[winner.job] {
+			continue
+		}
 		var replacement *job
 		for _, candidate := range candidates {
 			if replacement == nil || candidate.coverOrder > replacement.coverOrder {
 				replacement = candidate
 			}
 		}
-		m.selectCover(j.coverURL, replacement)
+		if next == nil {
+			next = old.cloneForUpdate()
+		}
+		source := CoverSource{Generation: next.revocation}
+		if replacement != nil {
+			source.Asset = m.coverAsset(replacement)
+		}
+		next.byURL[key] = source
+	}
+	if next != nil {
+		m.publishCovers(next)
 	}
 }
 
-func (m *Manager) selectCover(key string, j *job) {
-	old := m.Covers()
-	next := &CoverIndex{byURL: maps.Clone(old.byURL), remote: old.remote, revocation: old.revocation + 1}
+func (c *CoverIndex) cloneForUpdate() *CoverIndex {
+	next := &CoverIndex{byURL: maps.Clone(c.byURL), remote: c.remote, revocation: c.revocation + 1}
 	if next.byURL == nil {
 		next.byURL = make(map[string]CoverSource)
 	}
-	source := CoverSource{Generation: next.revocation}
-	if j != nil {
-		source.Asset = m.coverAsset(j)
-	}
-	next.byURL[key] = source
-	m.publishCovers(next)
+	return next
 }

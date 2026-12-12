@@ -387,7 +387,7 @@ func TestArtworkDiskRetainsMoreThan512URLsBelowByteQuota(t *testing.T) {
 
 // Write a valid header/index and a sparse body. The real quota charges logical
 // size as well as allocated blocks, without physically writing 512 MiB.
-func seedArtworkSparseRecord(t *testing.T, dir, raw string, size int64, used time.Time) {
+func seedArtworkSparseRecord(t testing.TB, dir, raw string, size int64, used time.Time) {
 	t.Helper()
 	row, err := json.Marshal(map[string]string{"id": raw + "#1"})
 	if err != nil || size <= 4+int64(len(row)) {
@@ -430,6 +430,17 @@ func TestArtworkDisk512MiBQuotaUsesLRUAndLowWater(t *testing.T) {
 			raw := func(i int) string { return fmt.Sprintf("https://i.ytimg.com/sparse-quota-%04d", i) }
 			old := time.Now().Add(-24 * time.Hour)
 			for i := range int(count) {
+				// Exercise both a cold inventory (new URL) and an already
+				// measured, incrementally filled inventory (replacement).
+				if replace && i == int(count)-1 {
+					row, _ := json.Marshal(map[string]string{"id": raw(i) + "#1"})
+					body := make([]byte, size-4-int64(len(row)))
+					copy(body, "sparse-body")
+					if err := setArtworkRecord(d, raw(i), "1", body); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
 				seedArtworkSparseRecord(t, dir, raw(i), size, old.Add(time.Duration(i)*time.Second))
 			}
 			groups, before, temps := artworkDiskInventory(t, dir)
@@ -461,6 +472,9 @@ func TestArtworkDisk512MiBQuotaUsesLRUAndLowWater(t *testing.T) {
 			groups, after, temps := artworkDiskInventory(t, dir)
 			if after > artworkDiskBudget*4/5 || temps != 0 {
 				t.Fatalf("quota crossing missed low-water: bytes=%d temporary=%d", after, temps)
+			}
+			if d.index == nil || d.index.total != after || len(d.index.groups) != groups {
+				t.Fatal("post-eviction index and disk charges diverged")
 			}
 			wantRemoved := int((before + unit - artworkDiskBudget*4/5 + size - 1) / size)
 			wantGroups := int(count) - wantRemoved
@@ -659,12 +673,26 @@ func TestArtworkDiskMultiProcessWriters(t *testing.T) {
 		t.Fatal("test executable unavailable")
 	}
 	dir := t.TempDir()
+	d := &artworkDisk{dir: dir}
+	const raw = "https://i.ytimg.com/process-vary"
+	if err := setArtworkRecord(d, raw, "1", []byte("before replacement")); err != nil {
+		t.Fatal(err)
+	}
+	// Keep an index live in the parent while the children replace one
+	// representation and add the others.
+	stamp := time.Now().Truncate(2 * time.Second)
+	if err := os.Chtimes(dir, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Get(raw); err != nil {
+		t.Fatal(err)
+	}
 	const count = 8
 	children := make([]*exec.Cmd, count)
 	for i := range count {
 		child := exec.CommandContext(t.Context(), executable, "-test.run=^TestArtworkDiskWriterProcess$")
 		// No inherited credentials, auth stores, process inspection or raw logs.
-		child.Env = []string{"YTMGO_ARTWORK_DISK_FIXTURE=" + dir, "YTMGO_ARTWORK_DISK_VARIANT=" + fmt.Sprint(i+1)}
+		child.Env = []string{"GOMAXPROCS=3", "YTMGO_ARTWORK_DISK_FIXTURE=" + dir, "YTMGO_ARTWORK_DISK_VARIANT=" + fmt.Sprint(i+1)}
 		child.Stdout, child.Stderr = io.Discard, io.Discard
 		if child.Start() != nil {
 			t.Fatal("fixture child failed to start")
@@ -676,15 +704,18 @@ func TestArtworkDiskMultiProcessWriters(t *testing.T) {
 			t.Fatal("fixture child failed")
 		}
 	}
-	d := &artworkDisk{dir: dir}
-	index, err := d.Get("https://i.ytimg.com/process-vary")
+	// Simulate a filesystem that coalesced all directory timestamp changes.
+	if err := os.Chtimes(dir, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	index, err := d.Get(raw)
 	var refs []json.RawMessage
 	if err != nil || json.Unmarshal(index, &refs) != nil || len(refs) != count {
 		t.Fatal("process writers lost a Vary representation")
 	}
 	for i := range count {
 		variant := fmt.Sprint(i + 1)
-		body, err := d.Get("https://i.ytimg.com/process-vary#" + variant)
+		body, err := d.Get(raw + "#" + variant)
 		if err != nil || !bytes.Equal(body, bytes.Repeat([]byte(variant), 8192)) {
 			t.Fatal("process writer published partial body")
 		}

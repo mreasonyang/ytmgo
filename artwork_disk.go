@@ -1,18 +1,16 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +37,7 @@ type artworkDisk struct {
 	dir          string
 	freeSpace    func(string) (uint64, error)
 	mu           sync.Mutex
+	index        *artworkDiskIndex
 	pending      map[string][]byte
 	pendingBytes int
 }
@@ -169,6 +168,8 @@ func (d *artworkDisk) Get(key string) ([]byte, error) {
 	if group == "" {
 		return nil, driver.ErrNotExist
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	lock, err := d.lock(false)
 	if err != nil {
 		return nil, driver.ErrNotExist
@@ -183,24 +184,29 @@ func (d *artworkDisk) Get(key string) ([]byte, error) {
 		}
 		return data, err
 	}
-	names, err := fs.Glob(os.DirFS(d.dir), group+".*")
+	index, err := d.loadIndex(lock)
 	if err != nil {
 		return nil, err
 	}
 	var refs []json.RawMessage
-	for _, name := range names {
+	var corrupt []string
+	for _, name := range index.names(group) {
 		path := filepath.Join(d.dir, name)
-		if _, ok := artworkRecordName(name); !ok {
-			continue
-		}
 		row, err := readArtworkRecord(path, false)
 		if err != nil || parseArtworkRef(row).ID != key+"#"+name[len(group)+1:] {
 			if errors.Is(err, errArtworkStorage) || err == nil {
-				_ = os.Remove(path)
+				corrupt = append(corrupt, path)
 			}
 			continue
 		}
 		refs = append(refs, json.RawMessage(row))
+	}
+	// A damaged file may also have changed size behind the cache's back.
+	// Discard the inventory and remeasure it after this exceptional cleanup.
+	if len(corrupt) != 0 && d.beginChange(lock, index) == nil {
+		for _, path := range corrupt {
+			_ = os.Remove(path)
+		}
 	}
 	if len(refs) == 0 {
 		return nil, driver.ErrNotExist
@@ -260,8 +266,15 @@ func (d *artworkDisk) write(group, variant string, ref, body []byte) error {
 		return err
 	}
 	defer lock.Close()
+	index, err := d.loadIndex(lock)
+	if err != nil {
+		return err
+	}
+	if err := d.beginChange(lock, index); err != nil {
+		return err
+	}
 	need := int64(4 + len(ref) + len(body))
-	if !d.makeRoom(group, need) {
+	if !d.makeRoom(index, group, need) {
 		return errArtworkStorage
 	}
 	f, err := os.CreateTemp(d.dir, ".write-")
@@ -271,7 +284,11 @@ func (d *artworkDisk) write(group, variant string, ref, body []byte) error {
 	defer os.Remove(f.Name())
 	var header [4]byte
 	binary.BigEndian.PutUint32(header[:], uint32(len(ref)))
-	_, err = io.Copy(f, io.MultiReader(bytes.NewReader(header[:]), bytes.NewReader(ref), bytes.NewReader(body)))
+	for _, part := range [][]byte{header[:], ref, body} {
+		if _, err = f.Write(part); err != nil {
+			break
+		}
+	}
 	closeErr := f.Close()
 	if err != nil {
 		return err
@@ -282,134 +299,34 @@ func (d *artworkDisk) write(group, variant string, ref, body []byte) error {
 	// Retire a previous Vary scheme before publishing the new one. For
 	// example, a formerly unvaried response must not satisfy a second
 	// language once this URL starts varying by Accept-Language.
-	names, err := fs.Glob(os.DirFS(d.dir), group+".*")
-	if err != nil {
-		return err
-	}
 	vary := parseArtworkRef(ref).Vary
+	target := group + "." + variant
+	names := index.names(group)
+	kept := names[:0]
 	for _, name := range names {
-		if _, ok := artworkRecordName(name); !ok || name == group+"."+variant {
+		if name == target {
 			continue
 		}
 		path := filepath.Join(d.dir, name)
 		row, readErr := readArtworkRecord(path, false)
-		if readErr == nil && !strings.EqualFold(vary, parseArtworkRef(row).Vary) {
+		if readErr != nil && !errors.Is(readErr, errArtworkStorage) {
+			return readErr
+		}
+		if readErr != nil || !strings.EqualFold(vary, parseArtworkRef(row).Vary) {
 			if err := os.Remove(path); err != nil {
 				return err
 			}
-		}
-	}
-	return os.Rename(f.Name(), filepath.Join(d.dir, group+"."+variant))
-}
-
-type artworkDiskGroup struct {
-	id    string
-	files []string
-	size  int64
-	used  time.Time
-}
-
-// Charge both old and incoming files during atomic replacement. Each format
-// and Vary representation contributes its allocated bytes to the same limit.
-func (d *artworkDisk) makeRoom(incoming string, need int64) bool {
-	entries, err := os.ReadDir(d.dir)
-	if err != nil {
-		return false
-	}
-	unit, err := artworkAllocationUnit(d.dir)
-	if err != nil || unit <= 0 {
-		return false
-	}
-	charge := func(n int64) int64 { return (n + unit - 1) / unit * unit }
-	groups := make(map[string]*artworkDiskGroup)
-	var total int64
-	for _, entry := range entries {
-		name := entry.Name()
-		if !entry.Type().IsRegular() {
 			continue
 		}
-		path := filepath.Join(d.dir, name)
-		id, ok := artworkRecordName(name)
-		if !ok {
-			// v1 stored a bare SHA-256 filename, with no HTTP validators.
-			legacy := len(name) == 64 && strings.Trim(name, "0123456789abcdef") == ""
-			if legacy || strings.HasPrefix(name, ".write-") {
-				if os.Remove(path) != nil {
-					return false
-				}
-				continue
-			}
-			// Include unknown regular files in the size ceiling; eviction only
-			// owns files matching a cache format.
-			info, err := entry.Info()
-			if err != nil {
-				return false
-			}
-			total += max(charge(info.Size()), artworkFileCharge(info))
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return false
-		}
-		g := groups[id]
-		if g == nil {
-			g = &artworkDiskGroup{id: id}
-			groups[id] = g
-		}
-		g.files = append(g.files, path)
-		size := max(charge(info.Size()), artworkFileCharge(info))
-		g.size += size
-		total += size
-		if info.ModTime().After(g.used) {
-			g.used = info.ModTime()
-		}
+		kept = append(kept, name)
 	}
-	freeSpace := d.freeSpace
-	if freeSpace == nil {
-		freeSpace = artworkFreeSpace
+	if err := os.Rename(f.Name(), filepath.Join(d.dir, target)); err != nil {
+		return err
 	}
-	free, err := freeSpace(d.dir)
-	if err != nil {
-		return false
-	}
-	need = max(charge(need), artworkWriteCharge(need))
-	required := uint64(need) + artworkDiskReserve
-	if total+need <= artworkDiskBudget && free >= required {
-		return true
-	}
-
-	// Recover headroom when crossing the byte limit. Re-read actual
-	// volume space after unlinking: snapshots and open handles can retain blocks.
-	byteTarget := int64(artworkDiskBudget)
-	if total+need > byteTarget {
-		byteTarget = byteTarget * 4 / 5
-	}
-	oldest := make([]*artworkDiskGroup, 0, len(groups))
-	for _, g := range groups {
-		if g.id != incoming {
-			oldest = append(oldest, g)
-		}
-	}
-	sort.Slice(oldest, func(i, j int) bool { return oldest[i].used.Before(oldest[j].used) })
-	for _, g := range oldest {
-		for _, path := range g.files {
-			if os.Remove(path) != nil {
-				return false
-			}
-		}
-		total -= g.size
-		if free < required {
-			free, err = freeSpace(d.dir)
-			if err != nil {
-				return false
-			}
-		}
-		if total+need <= byteTarget && free >= required {
-			return true
-		}
-	}
-	return false
+	kept = append(kept, target)
+	slices.Sort(kept)
+	d.finishChange(index, group, kept)
+	return nil
 }
 
 func (d *artworkDisk) Delete(key string) error {
@@ -417,26 +334,41 @@ func (d *artworkDisk) Delete(key string) error {
 	if group == "" {
 		return driver.ErrNotExist
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	lock, err := d.lock(false)
 	if err != nil {
 		return driver.ErrNotExist
 	}
 	defer lock.Close()
-	if variant != "" {
-		return os.Remove(filepath.Join(d.dir, group+"."+variant))
-	}
-	names, err := fs.Glob(os.DirFS(d.dir), group+".*")
+	index, err := d.loadIndex(lock)
 	if err != nil {
 		return err
 	}
-	for _, name := range names {
-		path := filepath.Join(d.dir, name)
-		if _, ok := artworkRecordName(name); ok {
-			if err := os.Remove(path); err != nil {
-				return err
-			}
+	names := index.names(group)
+	target := group + "." + variant
+	if variant != "" {
+		if _, ok := slices.BinarySearch(names, target); !ok {
+			return &os.PathError{Op: "remove", Path: filepath.Join(d.dir, target), Err: os.ErrNotExist}
 		}
 	}
+	if len(names) == 0 {
+		return nil
+	}
+	if err := d.beginChange(lock, index); err != nil {
+		return err
+	}
+	kept := names[:0]
+	for _, name := range names {
+		if variant != "" && name != target {
+			kept = append(kept, name)
+			continue
+		}
+		if err := os.Remove(filepath.Join(d.dir, name)); err != nil {
+			return err
+		}
+	}
+	d.finishChange(index, group, kept)
 	return nil
 }
 

@@ -104,7 +104,7 @@ func TestLikedMusicPendingFirstPageAndLastRemoval(t *testing.T) {
 	}
 }
 
-func TestUnlikedRecommendationUsesItsVisibleQueuePosition(t *testing.T) {
+func TestUnlikedRecommendationRemainsVisibleOutsidePlaylistQueue(t *testing.T) {
 	first, last := catalog.Item{ID: "first"}, catalog.Item{ID: "last"}
 	track, recommended := catalog.Item{ID: "rated", LikeKnown: true, Liked: true}, catalog.Item{ID: "recommended"}
 	page := catalog.Page{
@@ -125,9 +125,11 @@ func TestUnlikedRecommendationUsesItsVisibleQueuePosition(t *testing.T) {
 	}
 	app.playItem(first)
 	track.Liked = false
-	want := []catalog.Item{first, last, recommended, track}
-	if !slices.Equal(app.model.Queue, want) {
-		t.Fatalf("playing the first track created a queue out of shelf order: %+v", app.model.Queue)
+	if !slices.Equal(app.model.Page.Items, []catalog.Item{first, last, recommended, track}) {
+		t.Fatalf("recommendations lost their visible position: %+v", app.model.Page.Items)
+	}
+	if !slices.Equal(app.model.Queue, []catalog.Item{first, last}) {
+		t.Fatalf("recommendations joined the playlist queue: %+v", app.model.Queue)
 	}
 }
 

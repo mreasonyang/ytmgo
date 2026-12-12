@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -421,27 +422,19 @@ func (a *desktop) playItem(it catalog.Item) {
 		a.openItem(it)
 		return
 	}
-	// A list starts at the chosen track and retains its visible ordering.
-	items := playableItems(a.model.Page.Items)
-	index := -1
-	for i, v := range items {
-		if v.ID == it.ID {
-			index = i
-			break
-		}
+	items := pagePlaybackItems(&a.model, it)
+	index := slices.Index(items, it)
+	if index < 0 {
+		index = slices.IndexFunc(items, func(v catalog.Item) bool { return v.ID == it.ID })
 	}
 	if index >= 0 {
-		a.model.Queue = append([]catalog.Item(nil), items...)
-		a.queueIndex = index
+		a.replaceQueue(items, index)
 	} else {
-		a.model.Queue = []catalog.Item{it}
-		a.queueIndex = 0
+		a.replaceQueue([]catalog.Item{it}, 0)
 	}
 	a.startTrack(it)
-	a.queueGeneration++
-	queueGeneration := a.queueGeneration
 	if index < 0 {
-		generation := a.playGeneration
+		generation, queueGeneration := a.playGeneration, a.queueGeneration
 		go func() {
 			ctx, cancel := context.WithTimeout(a.ctx, 25*time.Second)
 			defer cancel()
@@ -449,20 +442,32 @@ func (a *desktop) playItem(it catalog.Item) {
 			if err != nil {
 				return
 			}
-			a.post(func() {
-				if generation != a.playGeneration || queueGeneration != a.queueGeneration {
-					return
-				}
-				a.model.Queue = []catalog.Item{it}
-				for _, q := range queue {
-					if q.ID != "" && q.ID != it.ID {
-						a.model.Queue = append(a.model.Queue, q)
-					}
-				}
-				a.queueIndex = 0
-				a.prepareNext()
-			})
+			a.post(func() { a.finishQueue(generation, queueGeneration, queue) })
 		}()
+	}
+}
+
+func (a *desktop) finishQueue(generation, queueGeneration uint64, items []catalog.Item) {
+	if generation != a.playGeneration || queueGeneration != a.queueGeneration || len(a.model.Queue) != 1 {
+		return
+	}
+	current := a.model.Queue[0]
+	queue := make([]catalog.Item, 1, len(items)+1)
+	queue[0] = current
+	for _, it := range items {
+		if it.ID != "" && it.ID != current.ID {
+			queue = append(queue, it)
+		}
+	}
+	a.replaceQueue(queue, 0)
+	a.prepareNext()
+}
+
+func (a *desktop) replaceQueue(items []catalog.Item, index int) {
+	a.queueGeneration++
+	a.model.Queue, a.queueIndex, a.queueOriginalOrder = items, index, nil
+	if a.model.Shuffle && len(items) > 0 {
+		a.shuffleUpcoming()
 	}
 }
 
@@ -483,6 +488,11 @@ func (a *desktop) startTrackAt(it catalog.Item, at time.Duration) {
 	}
 	a.cancelSeek()
 	a.playGeneration++
+	// A pending preparation may not have reached Player.Prepare yet. Only a
+	// load from the start of that same song can claim it.
+	if a.prepareCancel != nil && (a.preparedID != it.ID || at != 0) {
+		a.cancelPreparation()
+	}
 	a.preparedID = ""
 	generation := a.playGeneration
 	// A deliberate retry of the same track also restarts its requested video.
@@ -526,6 +536,11 @@ func (a *desktop) startTrackAt(it catalog.Item, at time.Duration) {
 		a.post(func() {
 			if generation != a.playGeneration {
 				return
+			}
+			// The foreground load has finished claiming its decoder. Retire
+			// any late preparation even when this was the final queue row.
+			if a.prepareCancel != nil {
+				a.cancelPreparation()
 			}
 			a.loadPending = false
 			a.model.PlaybackLoading = false
@@ -608,6 +623,9 @@ func (a *desktop) appendQueue(it catalog.Item) {
 	if it.ID == "" {
 		return
 	}
+	if a.model.Shuffle {
+		a.queueOriginalOrder = append(a.queueOriginalOrder, len(a.model.Queue))
+	}
 	a.model.Queue = append(a.model.Queue, it)
 	a.queueGeneration++
 	a.prepareNext()
@@ -621,7 +639,8 @@ func (a *desktop) removeFromQueue(ids []string) {
 	for _, id := range ids {
 		gone[id] = true
 	}
-	kept := a.model.Queue[:0:0]
+	kept := make([]catalog.Item, 0, len(a.model.Queue))
+	rows := make([]int, len(a.queueOriginalOrder))
 	index := -1
 	for i, it := range a.model.Queue {
 		if i == a.queueIndex {
@@ -629,12 +648,21 @@ func (a *desktop) removeFromQueue(ids []string) {
 		} else if gone[it.ID] {
 			continue
 		}
+		if len(rows) > 0 {
+			rows[i] = len(kept) + 1 // zero marks a removed row
+		}
 		kept = append(kept, it)
 	}
 	if len(kept) == len(a.model.Queue) {
 		return
 	}
-	a.model.Queue, a.queueIndex = kept, index
+	order := a.queueOriginalOrder[:0]
+	for _, row := range a.queueOriginalOrder {
+		if rows[row] != 0 {
+			order = append(order, rows[row]-1)
+		}
+	}
+	a.model.Queue, a.queueIndex, a.queueOriginalOrder = kept, index, order
 	a.queueGeneration++
 	a.prepareNext()
 	a.invalidate()
@@ -673,6 +701,15 @@ func (a *desktop) setAudioQuality(quality audioquality.Quality) {
 	a.invalidate()
 }
 
+func (a *desktop) cancelPreparation() {
+	if a.prepareCancel != nil {
+		a.prepareCancel()
+		a.prepareCancel = nil
+	}
+	a.preparedID = ""
+	a.player.ClearPrepared()
+}
+
 func (a *desktop) prepareNext() {
 	if a.player == nil {
 		return
@@ -685,11 +722,8 @@ func (a *desktop) prepareNext() {
 	if id == a.preparedID && (id == "" || quality == a.preparedQuality.Normalize()) {
 		return
 	}
-	if a.prepareCancel != nil {
-		a.prepareCancel()
-	}
+	a.cancelPreparation()
 	a.preparedID, a.preparedQuality = id, quality
-	a.player.ClearPrepared()
 	if id == "" {
 		return
 	}
@@ -925,15 +959,50 @@ func (a *desktop) mute() {
 	}
 }
 func (a *desktop) shuffle() {
-	a.queueGeneration++
+	// A pending catalog queue still belongs to this track. Apply whichever
+	// mode is active when it arrives, unless the queue itself was edited.
 	a.model.Shuffle = !a.model.Shuffle
-	if a.model.Shuffle && a.queueIndex >= 0 && a.queueIndex < len(a.model.Queue) {
-		tail := a.model.Queue[a.queueIndex+1:]
-		rand.Shuffle(len(tail), func(i, j int) { tail[i], tail[j] = tail[j], tail[i] })
+	if a.model.Shuffle {
+		a.shuffleUpcoming()
+	} else if len(a.queueOriginalOrder) > 0 {
+		queue := make([]catalog.Item, len(a.model.Queue))
+		index := -1
+		for original, row := range a.queueOriginalOrder {
+			queue[original] = a.model.Queue[row]
+			if row == a.queueIndex {
+				index = original
+			}
+		}
+		a.model.Queue, a.queueIndex = queue, index
+		a.queueOriginalOrder = nil
 	}
 	a.prepareNext()
 	a.invalidate()
 }
+
+// Keep played rows and the current song in place. Record positions instead
+// of IDs or item copies so duplicates and later rating edits survive undo.
+func (a *desktop) shuffleUpcoming() {
+	order := make([]int, len(a.model.Queue))
+	for i := range order {
+		order[i] = i
+	}
+	tail := order[min(len(order), a.queueIndex+1):]
+	a.queueOriginalOrder = order
+	if len(tail) < 2 {
+		return
+	}
+	// Draw again if a shuffle happened to leave every row in place.
+	for slices.IsSorted(tail) {
+		rand.Shuffle(len(tail), func(i, j int) { tail[i], tail[j] = tail[j], tail[i] })
+	}
+	queue := make([]catalog.Item, len(order))
+	for original, row := range order {
+		queue[row] = a.model.Queue[original]
+	}
+	a.model.Queue = queue
+}
+
 func (a *desktop) like() {
 	if a.model.Current.ID == "" {
 		return

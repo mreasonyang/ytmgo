@@ -276,7 +276,16 @@ func nativeSelectableTrack(c *ui.Context, b ui.Element, item catalog.Item, index
 	}
 	// One song's menu is its own; in the queue it can also leave it.
 	single := func() []nativeMenuItem {
-		items := nativeTrackItems(item, m, a)
+		actions := a
+		if play := a.PlayQueue; scope == nativeQueueScope && play != nil {
+			// The same song can occur at several positions. As on a plain
+			// click, play this row without rebuilding from the open page.
+			actions.Play = func(catalog.Item) {
+				m.selection.clear()
+				play(index)
+			}
+		}
+		items := nativeTrackItems(item, m, actions)
 		if scope == nativeQueueScope && a.QueueRemove != nil {
 			items = append(items, nativeMenuItem{label: a.Tr("nativeQueueRemove"), divider: true, run: func() {
 				a.QueueRemove([]string{item.ID})

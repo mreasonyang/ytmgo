@@ -779,10 +779,9 @@ func (a *desktop) clearAccountContent() {
 
 func (a *desktop) clearAccountPlayback() {
 	a.restoredTrack = false
-	a.model.Queue = nil
+	a.powerPlaybackSuspended = false
+	a.replaceQueue(nil, -1)
 	a.model.Current = catalog.Item{}
-	a.queueIndex = -1
-	a.queueGeneration++
 	a.model.PlaybackError = ""
 	a.model.clearLyrics("")
 	a.model.Liked = false

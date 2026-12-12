@@ -14,6 +14,7 @@ import (
 type playbackSession struct {
 	Version       int            `json:"version"`
 	Queue         []catalog.Item `json:"queue"`
+	OriginalOrder []int          `json:"originalOrder,omitempty"`
 	Index         int            `json:"index"`
 	Position      time.Duration  `json:"positionNs"`
 	Volume        float64        `json:"volume"`
@@ -24,7 +25,7 @@ func (a *desktop) savePlayback() {
 	if a.playbackPath == "" {
 		return
 	}
-	s := playbackSession{Version: 1, Index: a.queueIndex, Volume: a.model.Volume, UnmutedVolume: a.unmutedVolume}
+	s := playbackSession{Version: 1, Index: a.queueIndex, OriginalOrder: a.queueOriginalOrder, Volume: a.model.Volume, UnmutedVolume: a.unmutedVolume}
 	s.Queue = make([]catalog.Item, len(a.model.Queue))
 	for i, it := range a.model.Queue {
 		s.Queue[i] = it.PlaybackMetadata()
@@ -59,6 +60,18 @@ func (a *desktop) restorePlayback() {
 		s.Volume < 0 || s.Volume > 1 || s.UnmutedVolume <= 0 || s.UnmutedVolume > 1 {
 		return
 	}
+	// Older sessions have only the visible queue. A shuffled session must
+	// name every row exactly once so that shuffle can be undone after launch.
+	if len(s.OriginalOrder) != 0 && len(s.OriginalOrder) != len(s.Queue) {
+		return
+	}
+	seen := make([]bool, len(s.OriginalOrder))
+	for _, row := range s.OriginalOrder {
+		if row < 0 || row >= len(seen) || seen[row] {
+			return
+		}
+		seen[row] = true
+	}
 	for i, it := range s.Queue {
 		it = it.PlaybackMetadata()
 		if it.ID == "" {
@@ -68,6 +81,7 @@ func (a *desktop) restorePlayback() {
 	}
 	a.model.Volume, a.model.Muted, a.unmutedVolume = s.Volume, s.Volume == 0, s.UnmutedVolume
 	a.model.Queue, a.queueIndex = s.Queue, s.Index
+	a.model.Shuffle, a.queueOriginalOrder = len(s.OriginalOrder) != 0, s.OriginalOrder
 	if s.Index >= 0 {
 		it := s.Queue[s.Index]
 		a.model.Current = it

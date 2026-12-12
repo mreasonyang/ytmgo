@@ -103,6 +103,7 @@ type desktop struct {
 	videoGeneration                 atomic.Uint64
 	loadPending                     bool
 	queueIndex                      int
+	queueOriginalOrder              []int // current row indices in the original, unshuffled order
 	history                         []historyEntry
 	historyIndex                    int
 	returnPage                      *pageReturn

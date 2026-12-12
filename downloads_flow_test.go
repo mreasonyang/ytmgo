@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -172,6 +174,90 @@ func TestDownloadConfirmationBelongsToVisibleLibrary(t *testing.T) {
 	tt.Frame()
 	if len(m.Snapshot()) != 3 || len(app.model.Downloads) != 3 {
 		t.Fatal("unpublished additions were silently removed")
+	}
+}
+
+func TestDownloadSelectionMenuCannotRemoveRequeuedTrack(t *testing.T) {
+	app := queueTestDesktop(t, UIModel{Route: "downloads"})
+	app.downloads = newTestDownloads(t)
+	items := []catalog.Item{{ID: "aaaaaaaaaaa"}, {ID: "bbbbbbbbbbb"}, {ID: "ccccccccccc"}}
+	app.enqueueDownloads(items)
+	menu := func() func() {
+		t.Helper()
+		actions := app.actions(&artworkFrame{})
+		for _, cmd := range nativeSelectionItems(items[:2], app.model.Route, &app.model, actions) {
+			if cmd.label == actions.Tr("nativeDownloadRemoveSongs") {
+				return cmd.run
+			}
+		}
+		t.Fatal("selected downloads have no remove action")
+		return nil
+	}
+
+	stale := menu()
+	actions := app.actions(&artworkFrame{})
+	actions.DownloadRemove(items[0].ID)
+	actions.DownloadMany(items[:1])
+	preparing, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	app.preparedID, app.prepareCancel = items[0].ID, cancel
+	before := app.downloads.Snapshot()
+	stale()
+	if len(before) != 3 || !slices.Equal(app.model.Downloads, before) ||
+		!slices.Equal(app.downloads.Snapshot(), before) || preparing.Err() != nil {
+		t.Fatal("the old menu changed the requeued track or its playback preparation")
+	}
+
+	current := menu()
+	// A state update for the same rows must not invalidate the selection.
+	app.actions(&artworkFrame{}).DownloadPause(items[1].ID, true)
+	if app.model.downloadStates[items[1].ID] != downloads.Paused {
+		t.Fatal("the selected download did not pause")
+	}
+	current()
+	left := app.downloads.Snapshot()
+	if len(left) != 1 || left[0].Item.ID != items[2].ID || !slices.Equal(app.model.Downloads, left) ||
+		preparing.Err() == nil || app.preparedID != "" || app.model.DownloadNotice != "" {
+		t.Fatal("the current menu did not remove exactly the selection and release its preparation")
+	}
+}
+
+func TestDownloadRemovalFailureKeepsPlaybackPreparation(t *testing.T) {
+	root := t.TempDir()
+	library, err := downloads.New(t.Context(), root, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer library.Close()
+	app := queueTestDesktop(t, UIModel{Route: "downloads"})
+	app.downloads = library
+	const id = "aaaaaaaaaaa"
+	app.downloadItem(catalog.Item{ID: id})
+	preparing, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	app.preparedID, app.prepareCancel = id, cancel
+	revision := app.downloadRevision
+	index := filepath.Join(root, downloads.Guest, "index.json")
+	if err := os.Rename(index, index+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(index, 0700); err != nil {
+		t.Fatal(err)
+	}
+	app.removeDownloads(revision, []string{id})
+	if app.model.DownloadNotice != "nativeDownloadStorageError" || app.downloadRevision != revision ||
+		app.model.downloadStates[id] != downloads.Queued || app.preparedID != id || preparing.Err() != nil {
+		t.Fatal("failed index write changed the displayed selection or stopped playback preparation")
+	}
+	if err := os.Remove(index); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(index+".old", index); err != nil {
+		t.Fatal(err)
+	}
+	app.removeDownloads(revision, []string{id})
+	if app.model.DownloadNotice != "" || len(app.model.Downloads) != 0 || preparing.Err() == nil {
+		t.Fatal("retry did not complete the original removal")
 	}
 }
 

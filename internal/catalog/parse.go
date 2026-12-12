@@ -87,11 +87,11 @@ var containerKeys = []string{
 }
 
 type pageCursor struct {
-	token      string
-	query      bool
-	trackShelf bool
-	section    PlaylistSection
-	deferred   *pageCursor
+	token    string
+	query    bool
+	section  PlaylistSection
+	deferred *pageCursor
+	history  *cursorHistory
 }
 
 func parsePage(response map[string]any) (Page, pageCursor, error) {
@@ -113,6 +113,7 @@ func parsePageForStream(response map[string]any, collectionRoot bool, source Pla
 	}
 	token := pageCursor{}
 	playlistCursor := pageCursor{}
+	collection := collectionRoot || source == PlaylistSectionTracks
 	hasTrackShelf := false
 	seen := make(map[string]bool)
 	appendShelf := func(title string, items []Item, section PlaylistSection) {
@@ -142,6 +143,17 @@ func parsePageForStream(response map[string]any, collectionRoot bool, source Pla
 		}
 		switch node := value.(type) {
 		case []any:
+			// Prefer an explicit playlist shelf even if an untitled
+			// recommendation precedes it in the same section list.
+			if collection && !hasTrackShelf {
+				for _, child := range node {
+					entry, _ := child.(map[string]any)
+					if entry["musicPlaylistShelfRenderer"] != nil || entry["musicPlaylistShelfContinuation"] != nil {
+						hasTrackShelf = true
+						break
+					}
+				}
+			}
 			for _, child := range node {
 				walk(child, depth+1)
 			}
@@ -158,17 +170,6 @@ func parsePageForStream(response map[string]any, collectionRoot bool, source Pla
 			for _, kind := range []string{"musicCarouselShelfRenderer", "musicImmersiveCarouselShelfRenderer", "musicShelfRenderer", "musicPlaylistShelfRenderer", "gridRenderer", "musicShelfContinuation", "musicPlaylistShelfContinuation", "gridContinuation", "musicCardShelfRenderer"} {
 				if shelf, ok := node[kind].(map[string]any); ok {
 					origin := continuationToken(shelf)
-					if token.token == "" {
-						token = origin
-					}
-					// A playlist's section-list cursor loads recommendations;
-					// its own shelf cursor loads the remaining tracks. Keep both,
-					// including when every row on this page is unplayable.
-					playlistShelf := kind == "musicPlaylistShelfRenderer" || kind == "musicPlaylistShelfContinuation"
-					if playlistShelf && playlistCursor.token == "" && origin.token != "" {
-						playlistCursor = origin
-						playlistCursor.trackShelf = true
-					}
 					items := collectItems(shelf)
 					title := shelfTitle(shelf)
 					if kind == "musicCardShelfRenderer" {
@@ -179,18 +180,23 @@ func parsePageForStream(response map[string]any, collectionRoot bool, source Pla
 						// header names the section, such as "Top result".
 						title = joinedText(at(shelf, "header", "musicCardShelfHeaderBasicRenderer", "title"))
 					}
-					if title == "" && len(page.Shelves) == 0 && (kind == "musicShelfRenderer" || kind == "musicPlaylistShelfRenderer" || kind == "musicShelfContinuation" || kind == "musicPlaylistShelfContinuation") {
-						for _, item := range items {
-							if item.ID != "" && token.token != "" && token.token == origin.token && token.query == origin.query {
-								token.trackShelf = true
-								break
-							}
-						}
-					}
+					// The section list and its nested track shelf have independent
+					// cursors. Albums also use a plain, untitled music shelf here.
+					// Even an entirely unavailable track page can have a next one.
+					playlist := kind == "musicPlaylistShelfRenderer" || kind == "musicPlaylistShelfContinuation"
+					plain := (kind == "musicShelfRenderer" || kind == "musicShelfContinuation") &&
+						title == "" && len(page.Shelves) == 0 && !hasTrackShelf
 					section := PlaylistSectionUnknown
-					if playlistShelf && (collectionRoot || source == PlaylistSectionTracks) {
-						hasTrackShelf = true
-						section = PlaylistSectionTracks
+					if source != PlaylistSectionExtras && (playlist || collection && plain) {
+						if collection {
+							hasTrackShelf = true
+							section = PlaylistSectionTracks
+						}
+						if playlistCursor.token == "" && origin.token != "" {
+							playlistCursor = origin
+						}
+					} else if token.token == "" {
+						token = origin
 					}
 					appendShelf(title, items, section)
 					return
@@ -215,7 +221,11 @@ func parsePageForStream(response map[string]any, collectionRoot bool, source Pla
 				walk(header, depth+1)
 			}
 			if items := directItem(node); len(items) > 0 {
-				appendShelf("", items, PlaylistSectionUnknown)
+				section := PlaylistSectionUnknown
+				if collection && !hasTrackShelf {
+					section = PlaylistSectionTracks
+				}
+				appendShelf("", items, section)
 				return
 			}
 			for _, key := range containerKeys {
@@ -235,7 +245,7 @@ func parsePageForStream(response map[string]any, collectionRoot bool, source Pla
 		// Bare continuation rows inherit the cursor that produced them.
 		other := source
 		playlistCursor.section = source
-		if hasTrackShelf {
+		if collectionRoot || hasTrackShelf {
 			other = PlaylistSectionExtras
 			playlistCursor.section = PlaylistSectionTracks
 		}

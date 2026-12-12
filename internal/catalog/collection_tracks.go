@@ -2,41 +2,57 @@ package catalog
 
 import (
 	"context"
+	"slices"
 	"strings"
 )
 
-// CollectionTracks preserves the track-list order, excluding recommendation shelves.
-func (p Page) CollectionTracks() []Item {
-	var items []Item
-	marked := false
+// IsCollectionID identifies playlist and album browse destinations.
+func IsCollectionID(id string) bool {
+	return strings.HasPrefix(id, "VL") || strings.HasPrefix(id, "MPRE")
+}
+
+// HasMoreTracks is conservative for pages without a known cursor origin.
+func (p Page) HasMoreTracks() bool {
+	return p.Continuation != "" && p.ContinuationSection != PlaylistSectionExtras
+}
+
+// CollectionTrackRows walks only playable collection members. Rendering a
+// header can inspect them without copying an entire playlist on every frame.
+func (p Page) CollectionTrackRows(yield func(Item) bool) {
+	visit := func(items []Item) bool {
+		for _, item := range items {
+			if item.ID != "" && !yield(item) {
+				return false
+			}
+		}
+		return true
+	}
+	if len(p.Shelves) == 0 {
+		visit(p.Items)
+		return
+	}
+	marked := slices.ContainsFunc(p.Shelves, func(s Shelf) bool { return s.PlaylistSection != PlaylistSectionUnknown })
 	for _, shelf := range p.Shelves {
-		if shelf.PlaylistSection != PlaylistSectionUnknown {
-			marked = true
+		// On older pages a heading ends the run of untitled track shelves.
+		if !marked && shelf.Title != "" {
+			break
 		}
-		if shelf.PlaylistSection == PlaylistSectionTracks {
-			items = append(items, shelf.Items...)
-		}
-	}
-	if !marked {
-		switch {
-		case len(p.Shelves) == 0:
-			items = p.Items
-		case p.Shelves[0].Title == "":
-			// Album responses can use a plain, untitled music shelf.
-			items = p.Shelves[0].Items
+		if (!marked || shelf.PlaylistSection == PlaylistSectionTracks) && !visit(shelf.Items) {
+			return
 		}
 	}
-	tracks := make([]Item, 0, len(items))
-	for _, item := range items {
-		if item.ID != "" {
-			tracks = append(tracks, item)
-		}
+}
+
+// CollectionTracks returns an independent queue in track-list order.
+func (p Page) CollectionTracks() []Item {
+	tracks := make([]Item, 0, len(p.Items))
+	for item := range p.CollectionTrackRows {
+		tracks = append(tracks, item)
 	}
 	return tracks
 }
 
 // CollectionTracks uses fresh cursors, stopping before the outer recommendations.
-// A repeated upstream cursor is detected even if its local handle has changed.
 func (c *Client) CollectionTracks(ctx context.Context, id, params string) ([]Item, error) {
 	payload, err := browsePayload(id, params)
 	if err != nil {
@@ -51,24 +67,7 @@ func (c *Client) CollectionTracks(ctx context.Context, id, params string) ([]Ite
 		return nil, err
 	}
 	tracks := page.CollectionTracks()
-	seen := make(map[string]bool)
-	for page.Continuation != "" {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		c.mu.RLock()
-		next, ok := c.continuations[page.Continuation]
-		c.mu.RUnlock()
-		if !ok {
-			return nil, ErrExpiredContinuation
-		}
-		if next.cursor.section == PlaylistSectionExtras || (!next.cursor.trackShelf && next.cursor.section != PlaylistSectionTracks) {
-			break
-		}
-		if seen[next.cursor.token] {
-			return nil, ErrInvalidResponse
-		}
-		seen[next.cursor.token] = true
+	for page.HasMoreTracks() {
 		page, err = c.Continue(ctx, page.Continuation)
 		if err != nil {
 			return nil, err

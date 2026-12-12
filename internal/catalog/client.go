@@ -46,6 +46,7 @@ var (
 	ErrInvalidID                = errors.New("invalid YouTube Music item")
 	ErrUnavailable              = errors.New("YouTube Music is unavailable")
 	ErrInvalidResponse          = errors.New("YouTube Music returned an unsupported response")
+	ErrStalledContinuation      = fmt.Errorf("%w: pagination stopped progressing", ErrInvalidResponse)
 	ErrResponseTooLarge         = errors.New("YouTube Music response exceeded the size limit")
 	ErrNoLyrics                 = errors.New("lyrics are not available for this track")
 	ErrExpiredContinuation      = errors.New("this page has expired; refresh to load more")
@@ -62,7 +63,7 @@ var (
 )
 
 // Item is either playable (ID is a video ID) or browseable (BrowseID is set).
-// Kind is song, video, album, artist, playlist, or browse.
+// Kind is song, video, album, artist, playlist, podcast, episode, or browse.
 type Item struct {
 	ID           string        `json:"id,omitempty"`
 	Title        string        `json:"title"`
@@ -95,7 +96,7 @@ func (it Item) LibraryMetadata() Item {
 		return Item{}
 	}
 	switch it.Kind {
-	case "", "song", "video", "album", "artist", "playlist", "browse":
+	case "", "song", "video", "album", "artist", "playlist", "podcast", "episode", "browse":
 	default:
 		return Item{}
 	}
@@ -130,6 +131,12 @@ type Page struct {
 	Shelves      []Shelf `json:"shelves"`
 	Items        []Item  `json:"items"`
 	Continuation string  `json:"continuation,omitempty"`
+
+	// The next cursor may belong to recommendations after the last track.
+	ContinuationSection PlaylistSection `json:"-"`
+	// A separate full collection read can finish before browsing reaches
+	// the last track. The ordered IDs are local to that page visit.
+	CompleteTrackIDs []string `json:"-"`
 }
 
 // HTTPError contains only the operation, status and a fixed redirect category,
@@ -328,12 +335,13 @@ func (c *Client) Continue(ctx context.Context, handle string) (Page, error) {
 
 func (c *Client) page(ctx context.Context, endpoint string, payload map[string]any, title string) (Page, error) {
 	var album *albumMetadata
-	if endpoint == "browse" && strings.HasPrefix(textAt(payload, "browseId"), "MPRE") {
+	id := textAt(payload, "browseId")
+	if endpoint == "browse" && strings.HasPrefix(id, "MPRE") {
 		album = &albumMetadata{}
 	}
 	key, _ := json.Marshal(payload)
 	page, err := memoized(c, ctx, &c.pages, endpoint+":"+string(key), 2*time.Minute, 8<<20, pageBytes, func(work context.Context) (Page, error) {
-		return c.loadPage(work, endpoint, payload, title, pageCursor{}, "", album, nil, textAt(payload, "browseId") == "VLLM")
+		return c.loadPage(work, endpoint, payload, title, pageCursor{}, "", album, nil, IsCollectionID(id))
 	})
 	if err == nil && page.Continuation != "" {
 		c.mu.RLock()
@@ -363,7 +371,7 @@ func (c *Client) loadPage(ctx context.Context, endpoint string, payload map[stri
 	if err != nil {
 		return Page{}, err
 	}
-	if textAt(payload, "browseId") == "FEmusic_home" && len(page.Items) == 0 && len(page.Shelves) == 0 {
+	if cursor.token == "" && textAt(payload, "browseId") == "FEmusic_home" && len(page.Items) == 0 && len(page.Shelves) == 0 {
 		return Page{}, ErrInvalidResponse
 	}
 	if page.Title == "" {
@@ -373,9 +381,6 @@ func (c *Client) loadPage(ctx context.Context, endpoint string, payload map[stri
 		// Never mutate a context already shared by a remembered cursor.
 		completed := completeAlbumTracks(&page, *album)
 		album = &completed
-		if collectionRoot && token.trackShelf && token.section == PlaylistSectionUnknown {
-			token.section = PlaylistSectionTracks
-		}
 	}
 	if token.token != "" {
 		// Continuations are bound to the visitor that produced the page. Keep
@@ -390,7 +395,7 @@ func (c *Client) loadPage(ctx context.Context, endpoint string, payload map[stri
 			deferred = &continuation{endpoint: endpoint, cursor: *token.deferred, title: page.Title, payload: payload, visitorData: visitorData, deferred: deferred}
 			token.deferred = nil
 		}
-		if !token.trackShelf {
+		if token.section != PlaylistSectionTracks {
 			album = nil
 		}
 		deferred = &continuation{endpoint: endpoint, cursor: token, title: page.Title, payload: payload, visitorData: visitorData, album: album, deferred: deferred}
@@ -398,7 +403,12 @@ func (c *Client) loadPage(ctx context.Context, endpoint string, payload map[stri
 	// Exhausting the main track stream exposes the saved outer stream through
 	// the same opaque handle API. Failed requests leave the old handle usable.
 	if deferred != nil {
-		page.Continuation, err = c.rememberContinuation(scope, *deferred)
+		next := *deferred
+		if err := next.cursor.follow(cursor, page); err != nil {
+			return Page{}, err
+		}
+		page.ContinuationSection = next.cursor.section
+		page.Continuation, err = c.rememberContinuation(scope, next)
 		if err != nil {
 			return Page{}, err
 		}

@@ -37,6 +37,19 @@ func bareAlbumMetadataSong(id, title string) object {
 	return row
 }
 
+func TestAlbumMetadataDoesNotChangeLeadingRecommendationWithSameID(t *testing.T) {
+	recommendation := Item{ID: "abc123DEF_-", Title: "Another release"}
+	track := Item{ID: recommendation.ID, Title: "Album track"}
+	page := Page{Title: "Album", Items: []Item{recommendation}, Shelves: []Shelf{
+		{PlaylistSection: PlaylistSectionExtras, Items: []Item{recommendation}},
+		{PlaylistSection: PlaylistSectionTracks, Items: []Item{track}},
+	}}
+	completeAlbumTracks(&page, albumMetadata{})
+	if page.Items[0] != recommendation || page.Shelves[0].Items[0] != recommendation || page.Shelves[1].Items[0].Album != page.Title {
+		t.Fatal("metadata followed a video ID across collection sections")
+	}
+}
+
 func TestAlbumTrackMetadataUsesOnlyItsAlbumContext(t *testing.T) {
 	for _, id := range []string{"MPRE_album", "VL_playlist", "UC_artist"} {
 		t.Run(id, func(t *testing.T) {

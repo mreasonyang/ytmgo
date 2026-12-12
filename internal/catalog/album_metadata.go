@@ -16,19 +16,10 @@ func completeAlbumTracks(page *Page, context albumMetadata) albumMetadata {
 	if page.Artwork != "" {
 		context.artwork = page.Artwork
 	}
-	// The first untitled shelf is the album's track list. Named shelves hold
-	// recommendations/other releases and must retain their own metadata.
-	if len(page.Shelves) == 0 || page.Shelves[0].Title != "" {
-		return context
-	}
-	tracks := make(map[string]bool)
-	for _, item := range page.Shelves[0].Items {
-		if item.ID != "" {
-			tracks[item.ID] = true
-		}
-	}
+	// Only the album's own shelves inherit the header. A recommendation
+	// can share a video ID with an album track.
 	complete := func(item *Item) {
-		if !tracks[item.ID] {
+		if item.ID == "" {
 			return
 		}
 		if item.Artwork == "" {
@@ -41,12 +32,24 @@ func completeAlbumTracks(page *Page, context albumMetadata) albumMetadata {
 			item.Album = context.title
 		}
 	}
-	for i := range page.Items {
-		complete(&page.Items[i])
+	// The flat page keeps the first occurrence of a video ID. Record the
+	// section of that exact row, including a recommendation before the album.
+	firstIsTrack := make(map[string]bool, len(page.Items))
+	for _, shelf := range page.Shelves {
+		isTrack := shelf.PlaylistSection == PlaylistSectionTracks
+		for i := range shelf.Items {
+			item := &shelf.Items[i]
+			if _, seen := firstIsTrack[item.ID]; !seen {
+				firstIsTrack[item.ID] = isTrack
+			}
+			if isTrack {
+				complete(item)
+			}
+		}
 	}
-	for i := range page.Shelves {
-		for j := range page.Shelves[i].Items {
-			complete(&page.Shelves[i].Items[j])
+	for i := range page.Items {
+		if firstIsTrack[page.Items[i].ID] {
+			complete(&page.Items[i])
 		}
 	}
 	return context

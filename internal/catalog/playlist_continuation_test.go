@@ -30,11 +30,11 @@ func playlistPaginationResponse() object {
 }
 
 func TestPlaylistTrackCursorMustTakePriorityOverSectionCursor(t *testing.T) {
-	page, cursor, err := parsePage(playlistPaginationResponse())
+	page, cursor, err := parsePageForStream(playlistPaginationResponse(), true, PlaylistSectionUnknown)
 	if err != nil || len(page.Items) != 1 {
 		t.Fatal("playlist fixture did not parse")
 	}
-	if cursor.token != "synthetic-tracks-2" || cursor.query || !cursor.trackShelf {
+	if cursor.token != "synthetic-tracks-2" || cursor.query || cursor.section != PlaylistSectionTracks {
 		t.Fatal("playlist selected the section cursor instead of its track cursor")
 	}
 }
@@ -155,8 +155,10 @@ func TestLikedMusicPlaylistWithoutTrackCursor(t *testing.T) {
 		t.Fatal("outer cursor without a preceding track cursor lost its section")
 	}
 	ordinary, err := client.Browse(ctx, "VLsynthetic")
-	if err != nil || len(ordinary.Shelves) != 1 || ordinary.Shelves[0].PlaylistSection != PlaylistSectionUnknown || len(ordinary.Shelves[0].Items) != 2 {
-		t.Fatal("unrelated playlists changed their existing shelf grouping")
+	if err != nil || len(ordinary.Shelves) != 2 || ordinary.Shelves[0].PlaylistSection != PlaylistSectionTracks ||
+		ordinary.Shelves[1].PlaylistSection != PlaylistSectionExtras || ordinary.HasMoreTracks() ||
+		ordinary.ContinuationSection != PlaylistSectionExtras || len(ordinary.CollectionTracks()) != 1 {
+		t.Fatal("ordinary playlist treated its recommendations as more tracks")
 	}
 }
 

@@ -3,14 +3,36 @@ package librarysnapshot
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"ytmgo/internal/catalog"
 )
 
 const scopeA = "0123456789abcdef01234567"
 const scopeB = "fedcba9876543210fedcba98"
+
+func TestSnapshotPodcastAndEpisodeRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "account", "library.json")
+	want := []catalog.Item{
+		{Title: "Album", Kind: "album", BrowseID: "MPRE_album"},
+		{Title: "Show", Artist: "Host", Kind: "podcast", BrowseID: "MPSPshow", BrowseParams: "selected%3D"},
+		{Title: "Episode", Artist: "Host", Kind: "episode", ID: "abc123DEF_-", Duration: 1450 * time.Second},
+		{Title: "Episode details", Kind: "episode", BrowseID: "MPEDabc123DEF_-"},
+	}
+	items := slices.Clone(want)
+	items[2].Liked, items[2].LikeKnown = true, true
+	items = append(items, catalog.Item{Kind: "episode", ID: "invalid"}, catalog.Item{Kind: "podcast", BrowseID: "../invalid"})
+	if err := Save(path, scopeA, catalog.Page{Items: items, Continuation: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := Load(path, scopeA)
+	if !ok || !slices.Equal(got.Items, want) || got.Continuation != "" {
+		t.Fatalf("restored podcast metadata = %+v, ok = %v", got, ok)
+	}
+}
 
 func TestSnapshotRestartAndSelectedAccount(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "account", "library.json")

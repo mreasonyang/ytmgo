@@ -66,6 +66,44 @@ func TestCollectionPlaybackFollowsChosenShelf(t *testing.T) {
 	}
 }
 
+func TestNativeCollectionPlayIdenticalRows(t *testing.T) {
+	fixture, actions := nativeViewFixture()
+	app := queueTestDesktop(t, *fixture)
+	m := &app.model
+	first, repeated, next, related := m.Queue[1], m.Queue[2], m.Queue[3], m.Queue[4]
+	m.Route = "browse:VLduplicates"
+	m.Page = catalog.Page{Title: "Duplicates", Shelves: []catalog.Shelf{
+		{PlaylistSection: catalog.PlaylistSectionTracks, Items: []catalog.Item{first, repeated}},
+		{PlaylistSection: catalog.PlaylistSectionTracks, Items: []catalog.Item{repeated, next}},
+		{PlaylistSection: catalog.PlaylistSectionExtras, Title: "Related", Items: []catalog.Item{repeated, related}},
+	}}
+	m.Page.Items = []catalog.Item{first, repeated, repeated, next, repeated, related}
+	actions.Play = app.playItem
+	actions.PlayCollectionRow = app.playCollectionRow
+	tt := ui.NewTester(func(c *ui.Context) { nativeView(c, m, actions) }, 1440, 1400)
+	tt.Frame()
+	// Both target rows are exact copies. Address them relative to their
+	// unique neighbours so label lookup cannot choose the first copy.
+	after := rect(t, tt, nativeItemLabel(next))
+	tt.ClickAt(after.X+after.W/2, after.Y-after.H/2)
+	if app.queueIndex != 2 || m.Current != repeated || !slices.Equal(m.Queue, []catalog.Item{first, repeated, repeated, next}) {
+		t.Errorf("later playlist occurrence started at %d of %d rows", app.queueIndex, len(m.Queue))
+	}
+	neighbour := rect(t, tt, nativeItemLabel(related))
+	tt.RightClickAt(neighbour.X+neighbour.W/2, neighbour.Y-neighbour.H/2)
+	if err := chooseAppMenuItem(tt, actions.Tr("shellPlay")); err != nil {
+		t.Fatal(err)
+	}
+	if app.queueIndex != 0 || m.Current != repeated || !slices.Equal(m.Queue, []catalog.Item{repeated, related}) {
+		t.Errorf("recommendation started at %d of %d rows", app.queueIndex, len(m.Queue))
+	}
+	m.Page.Shelves[0].Items[0] = next
+	app.playCollectionRow(first, 0, 0)
+	if app.queueIndex != 0 || m.Current != repeated || !slices.Equal(m.Queue, []catalog.Item{repeated, related}) {
+		t.Fatal("a menu played the replacement for a row that disappeared")
+	}
+}
+
 func TestNativeCollectionHeaderTracksOnlyAndDownloadExtent(t *testing.T) {
 	fixture, actions := nativeViewFixture()
 	app := &desktop{historyIndex: -1, model: *fixture}

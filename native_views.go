@@ -150,6 +150,7 @@ type ViewActions struct {
 	Search                                              func(string)
 	Open, Play, QueueAppend                             func(catalog.Item)
 	PlayQueue                                           func(int)
+	PlayCollectionRow                                   func(catalog.Item, int, int)
 	Toggle, Next, Previous, Like, Shuffle, Repeat, Mute func()
 	Back, Forward, Reload, Account, SignOut             func()
 	RestoreAccount, SkipRestore, RetryLibrary           func()
@@ -185,6 +186,7 @@ type ViewActions struct {
 	pageReturnPainted    func(*nativePageViewport)
 	secondaryArtwork     bool
 	table                *nativeTable   // the track table a row is in, for choosing several
+	pageShelf, pageRow   int            // one-based shelf (zero outside a collection) and zero-based row
 	AppIcon              ui.ImageSource // the app icon, for About
 	collection           nativeCollectionMatch
 	artworkScale         float64
@@ -604,6 +606,14 @@ func (match nativeCollectionMatch) opens(route string) bool {
 		return route == "downloads"
 	}
 	return match.id != "" && route == "browse:"+match.id
+}
+
+func (a ViewActions) playPageItem(item catalog.Item) {
+	if a.pageShelf > 0 && a.PlayCollectionRow != nil {
+		a.PlayCollectionRow(item, a.pageShelf-1, a.pageRow)
+		return
+	}
+	a.Play(item)
 }
 
 func (a ViewActions) openCollection(m *UIModel, item catalog.Item) {
@@ -1835,7 +1845,11 @@ func nativePageContent(c *ui.Context, m *UIModel, a ViewActions, p nativePalette
 	}
 	shelves := m.Page.Shelves
 	for i := 0; i < len(shelves); i++ {
+		a := a
 		shelf := shelves[i]
+		if shelf.PlaylistSection != catalog.PlaylistSectionUnknown {
+			a.pageShelf = i + 1
+		}
 		if shelf.Title == "" {
 			// Continue numbering within a track list, never across the
 			// boundary between a playlist and its recommendations.
@@ -1848,7 +1862,6 @@ func nativePageContent(c *ui.Context, m *UIModel, a ViewActions, p nativePalette
 			continue
 		}
 		ui.Column(c.Key(fmt.Sprintf("shelf-%d", i))).Gap(12).Children(func() {
-			a := a
 			a.pageScrollCapture.shelf = nativeShelfKey{index: i, title: shelf.Title}
 			size := float32(tokenSizeH3)
 			nativeDisplay(ui.Text(c, shelf.Title).FontSize(size).MaxLines(1).Ellipsis("…").Role(ui.RoleHeading), shelf.Title, size)
@@ -1877,6 +1890,7 @@ func nativePageContent(c *ui.Context, m *UIModel, a ViewActions, p nativePalette
 					for start := 0; start < len(shelf.Items); start += 4 {
 						ui.Column(c.Key(fmt.Sprintf("songs-%d", start))).Width(columnWidth).Shrink(0).Children(func() {
 							for j := start; j < min(start+4, len(shelf.Items)); j++ {
+								clipped.pageRow = j
 								nativeTrack(c.Key(fmt.Sprintf("song-%d", j)), shelf.Items[j], j, m, clipped, p, nativeTrackRow, true, false)
 							}
 						})
@@ -1889,6 +1903,7 @@ func nativePageContent(c *ui.Context, m *UIModel, a ViewActions, p nativePalette
 				nativeScrollbar(c, shelfScroll, clipped.viewportScroll, p, nativeScrollbarCorners{}, nil)
 				shelfScroll.Children(func() {
 					for j, item := range shelf.Items {
+						clipped.pageRow = j
 						nativeCard(c.Key(fmt.Sprintf("card-%d", j)), item, m, clipped, p, size)
 					}
 				})
@@ -2378,7 +2393,7 @@ func nativeCard(c *ui.Context, item catalog.Item, m *UIModel, a ViewActions, p n
 	nativeTrackMenu(c, b, item, m, a, p)
 	if b.Clicked() {
 		if item.ID != "" {
-			a.Play(item)
+			a.playPageItem(item)
 		} else {
 			a.openCollection(m, item)
 		}
@@ -2425,9 +2440,13 @@ func nativeTrackTable(c *ui.Context, parts [][]catalog.Item, m *UIModel, a ViewA
 		}
 		j := 0
 		for _, items := range parts {
-			for _, item := range items {
+			for row, item := range items {
+				a.pageRow = row
 				nativeTrack(c.Key(fmt.Sprintf("list-%d", j)), item, offset+j, m, a, p, mode, compact, album)
 				j++
+			}
+			if a.pageShelf > 0 {
+				a.pageShelf++
 			}
 		}
 	})
@@ -2556,7 +2575,7 @@ func nativeTrack(c *ui.Context, item catalog.Item, index int, m *UIModel, a View
 		if mode == nativeTrackQueue {
 			a.PlayQueue(index)
 		} else if item.ID != "" {
-			a.Play(item)
+			a.playPageItem(item)
 		} else {
 			a.openCollection(m, item)
 		}
@@ -4032,7 +4051,7 @@ func nativeTrackItems(item catalog.Item, m *UIModel, a ViewActions) []nativeMenu
 		return []nativeMenuItem{{label: item.Title, run: func() { a.openCollection(m, item) }}}
 	}
 	items := []nativeMenuItem{
-		{label: a.Tr("shellPlay"), run: func() { a.Play(item) }},
+		{label: a.Tr("shellPlay"), run: func() { a.playPageItem(item) }},
 		{label: a.Tr("nativeAddToQueue"), disabled: a.QueueAppend == nil, run: func() { a.QueueAppend(item) }},
 	}
 	if a.Download != nil {

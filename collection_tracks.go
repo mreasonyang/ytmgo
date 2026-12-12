@@ -13,6 +13,41 @@ func isCollectionRoute(route string) bool {
 	return browse && catalog.IsCollectionID(id)
 }
 
+// A playlist and its recommendations can contain identical Item values.
+// Use the clicked coordinates when available, including across track pages.
+func (a *desktop) playCollectionRow(item catalog.Item, shelf, row int) {
+	shelves := a.model.Page.Shelves
+	if !isCollectionRoute(a.model.Route) || shelf < 0 || shelf >= len(shelves) {
+		return
+	}
+	origin := shelves[shelf]
+	if item.ID == "" || row < 0 || row >= len(origin.Items) || origin.Items[row].ID != item.ID {
+		return // the menu outlived the row
+	}
+	tracks := origin.PlaylistSection == catalog.PlaylistSectionTracks
+	size := len(origin.Items)
+	if tracks {
+		size = len(a.model.Page.Items)
+	}
+	queue := make([]catalog.Item, 0, size)
+	index := 0
+	for i, part := range shelves {
+		if i != shelf && !(tracks && part.PlaylistSection == catalog.PlaylistSectionTracks) {
+			continue
+		}
+		for j, it := range part.Items {
+			if i == shelf && j == row {
+				index = len(queue)
+			}
+			if it.ID != "" {
+				queue = append(queue, it)
+			}
+		}
+	}
+	a.replaceQueue(queue, index)
+	a.startTrack(queue[index])
+}
+
 // A recommendation clicked directly plays within its own shelf.
 func pagePlaybackItems(m *UIModel, chosen catalog.Item) []catalog.Item {
 	if !isCollectionRoute(m.Route) {

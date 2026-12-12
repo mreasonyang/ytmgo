@@ -120,6 +120,11 @@ func (p *Player) ResumeFromSuspend(ctx context.Context) error {
 		}
 		info, resolveErr := p.resolve(ctx, bookmark.track)
 		err = resolveErr
+		// A resolver can return a lease just as Stop or an identity change
+		// cancels the wake. Release it without opening another decoder.
+		if err == nil {
+			err = ctx.Err()
+		}
 		var decoder *pcmDecoder
 		if err == nil {
 			decoder, err = p.open(ctx, info, bookmark.position)

@@ -7,7 +7,7 @@ import (
 )
 
 func (a *desktop) suspendForPower() {
-	if a.quitting || a.player == nil || a.restoredTrack {
+	if a.quitting || a.player == nil || a.restoredTrack || a.model.Current.ID == "" {
 		return
 	}
 	a.powerGeneration++

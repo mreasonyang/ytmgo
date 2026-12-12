@@ -3,9 +3,16 @@ package player
 import (
 	"context"
 	"errors"
+	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"ytmgo/internal/accountsession"
+	"ytmgo/internal/audioquality"
+	"ytmgo/internal/catalog"
+	"ytmgo/internal/downloads"
 )
 
 func TestSuspendRetiresMediaAndResolvesFreshAtBookmark(t *testing.T) {
@@ -226,6 +233,147 @@ func TestWakeBookmarkCannotCrossAccountIdentity(t *testing.T) {
 	}
 	if err := p.ResumeFromSuspend(context.Background()); err != nil || p.Snapshot().Playing || p.suspended != nil {
 		t.Fatal("wake revived an account's revoked track")
+	}
+}
+
+func TestSuspendAfterPlaybackRevokedDoesNotReopenTrack(t *testing.T) {
+	for _, action := range []string{"stop", "sign out"} {
+		t.Run(action, func(t *testing.T) {
+			p := testPlayer()
+			defer p.Close()
+			p.configure = func(context.Context, AccountSession) error { return nil }
+			if err := p.SetAccount(t.Context(), accountFixture(false, 1)); err != nil {
+				t.Fatal(err)
+			}
+			var resolves, opens int
+			p.resolve = func(context.Context, audioTrack) (media, error) {
+				resolves++
+				return media{Duration: time.Minute, Video: true}, nil
+			}
+			p.open = func(context.Context, media, time.Duration) (*pcmDecoder, error) {
+				opens++
+				d, _ := zeroDecoder(60)
+				return d, nil
+			}
+			if err := p.LoadAt(t.Context(), "aaaaaaaaaaa", 10*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Pause(); err != nil {
+				t.Fatal(err)
+			}
+			p.SetVolume(.32)
+			if action == "stop" {
+				if err := p.Stop(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := p.SetAccount(t.Context(), AccountSession{Revision: 2}); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := p.Suspend(); err != nil {
+					t.Fatal(err)
+				}
+				if err := p.ResumeFromSuspend(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if resolves != 1 || opens != 1 {
+				t.Fatalf("revoked track resolved %d times and opened %d times, want initial load only", resolves, opens)
+			}
+			if got := p.Snapshot(); got != (State{Volume: .32}) {
+				t.Fatalf("revocation left track state behind: %+v", got)
+			}
+			if err := p.Play(); !errors.Is(err, ErrNoTrack) {
+				t.Fatalf("play after revocation: %v", err)
+			}
+		})
+	}
+}
+
+func TestWakeResolutionReturningAfterStopDoesNotOpenDecoder(t *testing.T) {
+	p := testPlayer()
+	defer p.Close()
+	if err := p.Load(t.Context(), "aaaaaaaaaaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	var opens, releases int
+	p.resolve = func(context.Context, audioTrack) (media, error) {
+		// Deliver a successful result just after the user stopped the track.
+		if err := p.Stop(); err != nil {
+			t.Error(err)
+		}
+		return media{Duration: time.Minute, release: func() { releases++ }}, nil
+	}
+	p.open = func(context.Context, media, time.Duration) (*pcmDecoder, error) {
+		opens++
+		d, _ := zeroDecoder(60)
+		return d, nil
+	}
+	if err := p.ResumeFromSuspend(t.Context()); !errors.Is(err, context.Canceled) || opens != 0 || releases != 1 {
+		t.Fatalf("late wake returned %v with %d opens, %d releases", err, opens, releases)
+	}
+}
+
+type wakeTestKeys struct{}
+
+func (wakeTestKeys) Get(string, accountsession.Interaction) ([]byte, error) {
+	return make([]byte, 32), nil
+}
+func (wakeTestKeys) Set(string, []byte) error { return accountsession.ErrStorage }
+func (wakeTestKeys) Delete(string, accountsession.Interaction) error {
+	return accountsession.ErrStorage
+}
+
+func TestSuspendAfterAccountRestoreKeepsPausedLocalTrack(t *testing.T) {
+	const id = "aaaaaaaaaaa"
+	library, err := downloads.New(t.Context(), t.TempDir(), wakeTestKeys{}, func(context.Context, string, audioquality.Quality) (downloads.Remote, error) {
+		const data = "fixture"
+		return downloads.Remote{
+			Format: downloads.Format{Type: "audio/mp4", Duration: time.Minute, Length: int64(len(data))},
+			Open: func(_ context.Context, start int64) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader(data[start:])), nil
+			},
+			Close: func() {},
+		}, nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer library.Close()
+	if err := library.Enqueue(library.Scope(), []catalog.Item{{ID: id}}, audioquality.Best); err != nil {
+		t.Fatal(err)
+	}
+	library.Online(true)
+	waitPlayerCondition(t, func() bool { return library.Has(id) })
+	library.Online(false)
+	p := testPlayer()
+	defer p.Close()
+	p.AttachDownloads(library)
+	p.configure = func(context.Context, AccountSession) error { return nil }
+	if err := p.Load(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Seek(17 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// The selected library is unchanged when its online identity is restored.
+	if err := p.SetAccount(t.Context(), accountFixture(false, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ResumeFromSuspend(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s := p.Snapshot(); s.Playing || s.Position != 17*time.Second || p.media == nil || !p.media.local {
+		t.Fatal("restoring the account revoked an available local bookmark")
 	}
 }
 

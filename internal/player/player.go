@@ -585,6 +585,18 @@ func (p *Player) Pause() error {
 	return nil
 }
 
+// A stopped or revoked track must not become a new bookmark on the next
+// Suspend. Detach its identity and media together, preserving user settings.
+func (p *Player) revokeTrackLocked() (*session, *media) {
+	old, info := p.session, p.media
+	p.session, p.media, p.wantPlay = nil, nil, false
+	p.currentTrack = audioTrack{}
+	p.seekReloadable = false
+	p.suspended, p.sleeping = nil, false
+	p.state = State{Volume: p.state.Volume}
+	return old, info
+}
+
 func (p *Player) Stop() error {
 	p.mu.Lock()
 	if p.closed {
@@ -596,14 +608,8 @@ func (p *Player) Stop() error {
 		p.cancel()
 		p.cancel = nil
 	}
-	old := p.session
-	oldMedia := p.media
-	p.session, p.media, p.wantPlay = nil, nil, false
-	p.seekReloadable = false
-	p.suspended, p.sleeping = nil, false
+	old, oldMedia := p.revokeTrackLocked()
 	p.clearPreparedLocked()
-	p.state.Position, p.state.Playing, p.state.Loading, p.state.Ended = 0, false, false, false
-	p.state.Error, p.state.ErrorDetails = "", FailureDetails{}
 	p.notifyChangedLocked()
 	p.mu.Unlock()
 	old.close()
